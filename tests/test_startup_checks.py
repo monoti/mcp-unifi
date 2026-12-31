@@ -19,6 +19,7 @@ test can tell "refused to start" from "started" without binding a port.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -140,6 +141,19 @@ def test_writable_audit_path_reports_writable(
     run_main()
     assert audit.sink_status() == {"sink": "file", "writable": True}
     assert not [r for r in caplog.records if r.name == "mcp_unifi.audit"]
+
+
+def test_the_audit_file_opens_on_a_system_without_nofollow(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Windows has no ``O_NOFOLLOW`` and no owner-only mode; startup crashed there."""
+    monkeypatch.delattr(os, "O_NOFOLLOW")
+    path = tmp_path / "audit.jsonl"
+    path.touch(mode=0o666)
+    assert audit._file_is_appendable(path)
+    link = tmp_path / "link.jsonl"
+    link.symlink_to(path)
+    assert not audit._file_is_appendable(link)
 
 
 def test_health_reports_an_unwritable_audit_log_without_failing(

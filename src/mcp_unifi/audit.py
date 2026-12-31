@@ -178,7 +178,14 @@ def _open_private(path: Path) -> int:
 
     Refuses a symlink and a file that anyone but its owner can read or write.
     """
-    descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
+    if not hasattr(os, "O_NOFOLLOW"):
+        # Windows reports every file as open to all, so its mode says nothing;
+        # the access list of the folder decides who can read the log there.
+        if path.is_symlink():
+            raise PermissionError("Audit file must not be a symlink.")
+        return os.open(path, flags | getattr(os, "O_BINARY", 0), 0o600)
+    descriptor = os.open(path, flags | os.O_NOFOLLOW, 0o600)
     if os.fstat(descriptor).st_mode & 0o077:
         os.close(descriptor)
         raise PermissionError("Audit file requires owner-only permissions.")

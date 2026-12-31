@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The server starts on Windows. It opened its audit file with a flag that Windows does not have. The owner-only check on that file applies to Linux and macOS, so keep the file in a private folder on Windows.
 - **A cancelled recorder of unanswered approval questions starts again by itself (#292).** With `MCP_UNIFI_APPROVAL=elicit`, a background task writes an audit record for each question nobody answers. If that task was cancelled while the server kept running, the records waited until the next tool call. It now tries again after 30 seconds.
 
 ## [0.37.0] - 2026-12-29
