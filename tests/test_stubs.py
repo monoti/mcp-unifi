@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Callable
+
 import pytest
 
+from mcp_unifi.clients.errors import DiagnosticError, UniFiError
 from mcp_unifi.clients.stubs import StubState
+from mcp_unifi.clients.zone_firewall_stubs import ZoneFirewallStubState
 
 
 def test_seed_data_present(stub_state: StubState) -> None:
@@ -210,6 +215,31 @@ def test_block_unknown_client_returns_none(stub_state: StubState) -> None:
     assert stub_state.unblock_client("00:00:00:00:00:00") is None
 
 
+def test_list_user_records_matches_find_user_by_mac(stub_state: StubState) -> None:
+    """The batch lookup and the single lookup land on the same record per MAC."""
+    records = stub_state.list_user_records()
+    macs = [r["mac"] for r in records]
+    assert len(macs) == len(set(macs))
+    for record in records:
+        assert stub_state.find_user_by_mac(record["mac"]) is record
+
+
+def test_update_user_merges_and_clears(stub_state: StubState) -> None:
+    client = stub_state.list_clients()[0]
+    before = dict(client)
+    stub_state.update_user(client["_id"], {"note": "desk", "noted": True})
+    assert client == {**before, "note": "desk", "noted": True}
+    stub_state.update_user(client["_id"], {"name": "", "note": ""})
+    assert "name" not in client
+    assert "note" not in client
+    assert "use_fixedip" not in client
+
+
+def test_update_user_unknown_id_raises_unifi_error(stub_state: StubState) -> None:
+    with pytest.raises(UniFiError):
+        stub_state.update_user("nope", {"name": "x"})
+
+
 def test_reconnect_client(stub_state: StubState) -> None:
     mac = stub_state.list_clients()[0]["mac"]
     assert stub_state.reconnect_client(mac) is True
@@ -251,18 +281,22 @@ def test_set_port_state_unknown_port(stub_state: StubState) -> None:
     assert stub_state.set_port_state(switch_mac, 999, enable=False) is None
 
 
-def test_dhcp_lease_crud(stub_state: StubState) -> None:
+@pytest.mark.parametrize("ref_key", ["_id", "legacy_id"])
+def test_dhcp_lease_crud(stub_state: StubState, ref_key: str) -> None:
+    """A lease's ``network_id`` is the network's UUID ``_id`` or, for one made
+    before Network 11, its ``legacy_id``; the stub keeps either as given."""
     net = stub_state.list_networks()[0]
     lease = stub_state.create_dhcp_lease(
         {
             "mac": "11:22:33:44:55:66",
             "fixed_ip": "192.168.1.50",
-            "network_id": net["_id"],
+            "network_id": net[ref_key],
             "name": "Pi",
             "use_fixedip": True,
         }
     )
     assert "_id" in lease
+    assert lease["network_id"] == net[ref_key]
     assert any(item["_id"] == lease["_id"] for item in stub_state.list_dhcp_leases())
     assert stub_state.delete_dhcp_lease(lease["_id"]) is True
     assert stub_state.delete_dhcp_lease(lease["_id"]) is False
@@ -337,3 +371,91 @@ def test_firewall_policy_seed_points_at_seeded_zones(stub_state: StubState) -> N
     assert policies[0]["predefined"] is True
     assert policies[0]["source"]["zone_id"] in zone_ids
     assert policies[0]["destination"]["zone_id"] in zone_ids
+
+
+# ---------------------------------------------------------------------------
+# Failure injection reaches every mutating method, not only the ones a composite
+# happened to need when the hook was first added.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "update_device",
+        "restart_device",
+        "locate_device",
+        "set_port_state",
+        "update_network",
+        "update_wlan",
+        "update_firewall_rule",
+        "update_firewall_group",
+        "update_route",
+        "update_traffic_rule",
+        "update_traffic_route",
+        "update_content_filter",
+        "update_dynamic_dns",
+        "create_port_profile",
+        "update_port_profile",
+        "delete_port_profile",
+        "unblock_client",
+        "reconnect_client",
+        "update_user",
+        "update_port_forward",
+        "trigger_speedtest",
+    ],
+)
+def test_fail_next_reaches_every_mutating_method(stub_state: StubState, method: str) -> None:
+    stub_state.fail_next(method, DiagnosticError(f"{method} injected"))
+    # Arguments do not matter: the queued failure is raised before any lookup.
+    with pytest.raises(UniFiError, match=f"{method} injected"):
+        getattr(stub_state, method)(*(["x"] * _arity(getattr(stub_state, method))))
+
+
+def _arity(fn: Callable[..., object]) -> int:
+    """Number of positional arguments ``fn`` requires."""
+    return sum(
+        1
+        for p in inspect.signature(fn).parameters.values()
+        if p.default is inspect.Parameter.empty and p.kind is p.POSITIONAL_OR_KEYWORD
+    )
+
+
+# ---------------------------------------------------------------------------
+# Zone policy index
+# ---------------------------------------------------------------------------
+
+
+def test_zone_policy_index_is_not_reused_after_a_delete() -> None:
+    zones = ZoneFirewallStubState()
+    zones.migrate()
+    zone_id = next(iter(zones.zone_ids.values()))
+
+    def body(name: str) -> dict[str, object]:
+        return {
+            "action": "ALLOW",
+            "destination": {"zoneId": zone_id},
+            "source": {"zoneId": zone_id},
+            "enabled": True,
+            "ipProtocolScope": {"ipVersion": "IPV4"},
+            "loggingEnabled": False,
+            "name": name,
+        }
+
+    first = zones.create_policy(body("a"))
+    second = zones.create_policy(body("b"))
+    zones.delete_policy(first["id"])
+    third = zones.create_policy(body("c"))
+
+    indexes = [p["index"] for p in zones.policies]
+    assert len(set(indexes)) == len(indexes), indexes
+    assert third["index"] != second["index"]
+    assert third["index"] > second["index"]
+
+
+def test_delete_network_refuses_attr_no_delete(stub_state: StubState) -> None:
+    """A real console will not delete the WAN; the stub used to drop it."""
+    wan = next(n for n in stub_state.list_networks() if n.get("attr_no_delete"))
+    with pytest.raises(UniFiError, match="attr_no_delete"):
+        stub_state.delete_network(wan["_id"])
+    assert any(n["_id"] == wan["_id"] for n in stub_state.list_networks())

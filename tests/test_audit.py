@@ -11,8 +11,11 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import os
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -174,7 +177,7 @@ async def test_emit_writes_jsonl_with_full_envelope(tmp_path: Path) -> None:
     assert event.args["api_key"] == REDACTED
     assert event.args["vlan_id"] == 50
     assert event.error is None
-    assert event.schema == "1"
+    assert event.schema == "2"
     assert event.ts.endswith("Z")
 
     # File contains exactly one well-formed line with the same data.
@@ -188,7 +191,7 @@ async def test_emit_writes_jsonl_with_full_envelope(tmp_path: Path) -> None:
     assert record["args"]["vlan_id"] == 50
     assert record["result"] == {"_id": "abc", "vlan_id": 50}
     assert record["error"] is None
-    assert record["schema"] == "1"
+    assert record["schema"] == "2"
 
 
 async def test_emit_failure_carries_error_string(tmp_path: Path) -> None:
@@ -204,9 +207,9 @@ async def test_emit_failure_carries_error_string(tmp_path: Path) -> None:
         error="UniFiError: 404 not found",
     )
     assert event.success is False
-    assert event.error == "Operation failed."
+    assert event.error == "UniFiError: 404 not found"
     record = json.loads(sink.path.read_text(encoding="utf-8").splitlines()[0])
-    assert record["error"] == "Operation failed."
+    assert record["error"] == "UniFiError: 404 not found"
 
 
 async def test_emit_creates_parent_directories(tmp_path: Path) -> None:
@@ -446,7 +449,7 @@ async def test_parse_jsonl_round_trips_emitted_events(tmp_path: Path) -> None:
     events = parse_jsonl(target.read_text(encoding="utf-8").splitlines())
     assert len(events) == 2
     assert events[0].tool == "list_devices"
-    assert events[1].error == "Operation failed."
+    assert events[1].error == "not found"
     assert events[1].success is False
 
 
@@ -546,3 +549,137 @@ async def test_latency_rounded_to_three_decimals(tmp_path: Path) -> None:
     log = AuditLog(sink=sink)
     event = await log.emit("default", "list_devices", {}, [], True, latency_ms=12.3456789)
     assert event.latency_ms == 12.346
+
+
+# ---------------------------------------------------------------------------
+# A sink that fails says so, and the next record is still readable
+# ---------------------------------------------------------------------------
+
+
+async def _emit(log: AuditLog, tool: str, **extra: Any) -> None:
+    await log.emit(
+        controller="default", tool=tool, args={}, result=None, success=True, latency_ms=1.0, **extra
+    )
+
+
+async def test_a_record_after_a_cut_off_write_starts_on_its_own_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A disk that fills mid-record leaves half a line; the next record must not join it."""
+    path = tmp_path / "audit.jsonl"
+    log = AuditLog(FileSink(path))
+    await _emit(log, "before")
+    real_open = os.fdopen
+
+    class _FullDisk:
+        def __init__(self, fh: Any) -> None:
+            self.fh = fh
+
+        def __enter__(self) -> _FullDisk:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            self.fh.close()
+
+        def write(self, text: str) -> None:
+            self.fh.write(text[:40])
+            self.fh.flush()
+            raise OSError(28, "No space left on device")
+
+    def full_disk_open(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        fh = real_open(fd, mode, *args, **kwargs)
+        return _FullDisk(fh) if mode == "a" else fh
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "fdopen", full_disk_open)
+        await _emit(log, "cut_off")
+    await _emit(log, "after")
+    await _emit(log, "later")
+
+    readable = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        with contextlib.suppress(ValueError):
+            readable.append(json.loads(line)["tool"])
+    assert readable == ["before", "after", "later"]
+
+
+@pytest.fixture()
+def _own_syslog_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every ``SyslogSink`` shares one logger; other tests leave fake handlers on it."""
+    monkeypatch.setattr(logging.getLogger("mcp_unifi.audit.syslog"), "handlers", [])
+
+
+@pytest.mark.usefixtures("_own_syslog_handlers")
+async def test_syslog_sink_reports_a_record_it_could_not_send(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With no socket (the container image has no /dev/log) a record is not "written"."""
+    sink = SyslogSink(address=str(tmp_path / "no-socket"))
+    log = AuditLog(sink)
+    try:
+        with pytest.raises(OSError):
+            await _emit(log, "delete_vlan", raise_errors=True)
+        await _emit(log, "delete_vlan")  # a tool call's record still never raises
+    finally:
+        await log.aclose()
+    assert "audit sink write failed" in caplog.text
+
+
+@pytest.mark.usefixtures("_own_syslog_handlers")
+async def test_syslog_host_and_port_address_reaches_a_udp_listener(
+    env_clean: pytest.MonkeyPatch,
+) -> None:
+    """The documented ``host:port`` form was opened as a socket path named host:port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.settimeout(5)
+        env_clean.setenv(audit.ENV_SINK, "syslog")
+        env_clean.setenv(audit.ENV_SYSLOG_ADDRESS, f"127.0.0.1:{listener.getsockname()[1]}")
+        log = AuditLog(_build_sink_from_env())
+        try:
+            await _emit(log, "list_wlans", raise_errors=True)
+            assert b'"tool": "list_wlans"' in listener.recv(65536)
+        finally:
+            await log.aclose()
+
+
+@pytest.mark.parametrize(
+    ("value", "address"),
+    [
+        ("/dev/log", "/dev/log"),
+        ("/run/odd:514", "/run/odd:514"),
+        ("logs.lan:514", ("logs.lan", 514)),
+        ("[::1]:514", ("::1", 514)),
+        ("logs.lan", "logs.lan"),
+        ("logs.lan:99999", "logs.lan:99999"),
+    ],
+)
+def test_syslog_address_forms(value: str, address: str | tuple[str, int]) -> None:
+    assert audit._syslog_address(value) == address
+
+
+@pytest.mark.usefixtures("_own_syslog_handlers")
+async def test_syslog_host_that_does_not_resolve_yet_is_tried_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A DNS failure loses that record with an error. It never fails the call or sticks."""
+    sent: list[str] = []
+    resolves = False
+
+    class _Handler(logging.Handler):
+        def __init__(self, address: object) -> None:
+            super().__init__()
+            if not resolves:
+                raise socket.gaierror("name not known")
+
+        def emit(self, record: logging.LogRecord) -> None:
+            sent.append(record.getMessage())
+
+    monkeypatch.setattr(audit.logging.handlers, "SysLogHandler", _Handler)
+    log = AuditLog(SyslogSink(address=("logs.lan", 514)))
+    with pytest.raises(socket.gaierror):
+        await _emit(log, "first", raise_errors=True)
+    resolves = True
+    await _emit(log, "second", raise_errors=True)
+    await log.aclose()
+    assert [json.loads(line)["tool"] for line in sent] == ["second"]

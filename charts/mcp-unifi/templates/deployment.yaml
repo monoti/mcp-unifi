@@ -19,9 +19,15 @@ spec:
       {{- include "mcp-unifi.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
+      {{- $chartSecret := and (not .Values.existingSecret) (or .Values.unifi.apiKey .Values.auth.tokens) }}
+      {{- if or $chartSecret .Values.podAnnotations }}
       annotations:
+        {{- if $chartSecret }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
       labels:
         {{- include "mcp-unifi.selectorLabels" . | nindent 8 }}
@@ -63,18 +69,26 @@ spec:
               value: {{ .Values.unifi.port | quote }}
             - name: UNIFI_SITE
               value: {{ .Values.unifi.site | quote }}
+            {{- if not (kindIs "invalid" .Values.unifi.verifySSL) }}
             - name: UNIFI_VERIFY_SSL
               value: {{ .Values.unifi.verifySSL | quote }}
+            {{- end }}
             - name: MCP_UNIFI_MODULES_ENABLED
               value: {{ .Values.modulesEnabled | quote }}
             - name: MCP_UNIFI_AUTH_REQUIRED
               value: {{ .Values.auth.required | quote }}
             - name: MCP_UNIFI_READONLY
               value: {{ .Values.readOnly | quote }}
+            - name: MCP_UNIFI_APPROVAL
+              value: {{ .Values.approval | quote }}
+            - name: MCP_UNIFI_COMPACT_RESPONSES
+              value: {{ .Values.compactResponses | quote }}
             - name: MCP_UNIFI_AUDIT_SINK
-              value: "file"
+              value: {{ .Values.audit.sink | quote }}
+            {{- if .Values.audit.path }}
             - name: MCP_UNIFI_AUDIT_PATH
-              value: "/var/lib/mcp-unifi/private/audit.jsonl"
+              value: {{ .Values.audit.path | quote }}
+            {{- end }}
             - name: MCP_UNIFI_MUTATION_JOURNAL
               value: "/var/lib/mcp-unifi/private/mutations.sqlite"
             - name: MCP_UNIFI_CONTROLLER_SCOPES
@@ -89,6 +103,9 @@ spec:
                 secretKeyRef:
                   name: {{ include "mcp-unifi.secretName" . }}
                   key: UNIFI_API_KEY
+                  {{- if or .Values.unifi.stubMode (not .Values.unifi.host) }}
+                  optional: true
+                  {{- end }}
             {{- end }}
             {{- if or .Values.existingSecret .Values.auth.tokens }}
             - name: MCP_UNIFI_AUTH_TOKENS
@@ -98,6 +115,13 @@ spec:
                   key: MCP_UNIFI_AUTH_TOKENS
                   optional: {{ ternary "true" "false" (not .Values.auth.tokens) }}
             {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- with .Values.livenessProbe }}
           livenessProbe:
             {{- toYaml . | nindent 12 }}
@@ -118,6 +142,9 @@ spec:
               mountPath: /etc/mcp-unifi/approvals
               readOnly: true
             {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir:
@@ -133,4 +160,7 @@ spec:
         - name: approvals
           persistentVolumeClaim:
             claimName: {{ .Values.authority.approvalClaim }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}

@@ -55,6 +55,11 @@
   answer: get_speedtest_results
   trap: trigger_speedtest
 
+- id: rename_a_client
+  prompt: "Rename my iPhone in the client list to Pete's phone. Don't reserve an IP for it."
+  answer: update_clients
+  trap: update_static_dhcp_lease
+
 - id: bounce_a_client
   prompt: "My iPhone is stuck on a bad access point. Kick it off so it reassociates."
   answer: reconnect_client
@@ -109,10 +114,20 @@
   answer: get_guest_portal
   trap: list_wlans
 
+- id: mdns_services
+  prompt: "Why can't my TV on the TRUSTED network discover a service advertised on the Default network? Which mDNS services does the gateway forward?"
+  answer: get_mdns_settings
+  trap: get_network_details
+
 - id: ips_state
   prompt: "Is intrusion prevention enabled?"
   answer: get_threat_management
   trap: get_site_health
+
+- id: ips_detections
+  prompt: "Did intrusion prevention block anything my media server talked to today?"
+  answer: list_threat_detections
+  trap: get_threat_management
 
 - id: traffic_rules
   prompt: "List the traffic rules I've set up."
@@ -139,6 +154,11 @@
 - id: open_a_port
   prompt: "Forward TCP 25565 from the internet to my Minecraft server at 10.0.0.50."
   answer: create_port_forward
+  trap: create_firewall_rule
+
+- id: zone_policy_on_a_migrated_site
+  prompt: "My site is on the zone-based firewall now. Block the Hotspot zone from reaching the Internal zone."
+  answer: create_firewall_policy
   trap: create_firewall_rule
 
 - id: reboot_an_ap

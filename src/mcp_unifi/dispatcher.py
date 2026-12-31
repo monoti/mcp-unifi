@@ -18,6 +18,7 @@ import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, overload
 
+from mcp_unifi._fastmcp_compat import registered_tools
 from mcp_unifi.authority import CLIENTS, Authority, Target, principal
 from mcp_unifi.backends import (
     AccessBackend,
@@ -60,7 +61,18 @@ KNOWN_MODULES = frozenset({"network", "protect", "access"})
 
 
 class UnknownControllerError(KeyError):
-    """Raised when a tool requests a controller name that wasn't configured."""
+    """Raised when a tool requests a controller name that wasn't configured.
+
+    A :class:`KeyError` so every ``except KeyError`` that guards a registry
+    lookup keeps catching it. ``KeyError.__str__`` returns the ``repr`` of its
+    argument, built for a bare missing key, which wrapped this sentence in a
+    second pair of quotes on its way into the error envelope
+    (``"\"Unknown controller 'nope'. Available: default.\""``). The message
+    is a sentence, not a key, so it is returned as written.
+    """
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else ""
 
 
 class UnknownModuleError(ValueError):
@@ -121,6 +133,7 @@ class ControllerRegistry:
         access_backends: dict[str, AccessBackend] | None = None,
         default_name: str | None = None,
         authority: Authority | None = None,
+        unusable: dict[str, str] | None = None,
     ) -> None:
         if not backends:
             raise ValueError("ControllerRegistry requires at least one backend.")
@@ -131,6 +144,8 @@ class ControllerRegistry:
         self.authority = authority
         self._backends = dict(backends)
         self._default_name = default_name
+        #: Controllers whose API key was set aside, with the reason to give.
+        self._unusable = dict(unusable or {})
         self._protect_backends: dict[str, ProtectBackend] = (
             dict(protect_backends) if protect_backends else {}
         )
@@ -174,11 +189,34 @@ class ControllerRegistry:
             )
         raise UnknownControllerError(f"Unknown controller '{name}'. Available: {available}.")
 
-    def get(self, name: str) -> Backend:
+    def allowed_name(self, name: str) -> str:
+        """:meth:`resolve_name`, refusing a controller outside the caller's scope.
+
+        Raises:
+            UnknownControllerError: no controller has that name.
+            ControllerScopeDenied: the caller has no scope for it.
+        """
         resolved = self.resolve_name(name)
         if self.authority is not None:
             self.authority.check_scope(resolved)
-        return self._backends[resolved]
+        return resolved
+
+    def _usable_name(self, name: str) -> str:
+        """:meth:`allowed_name`, refusing a controller that has no usable API key."""
+        resolved = self.allowed_name(name)
+        if resolved in self._unusable:
+            raise DiagnosticError(f"{self._unusable[resolved]} Nothing was sent to the gateway.")
+        return resolved
+
+    def get(self, name: str) -> Backend:
+        """Return the Network backend registered for ``name``.
+
+        Raises:
+            UnknownControllerError: no controller has that name.
+            UniFiError: the caller is out of scope for it, or its API key cannot
+                be sent, so was set aside at startup.
+        """
+        return self._backends[self._usable_name(name)]
 
     def get_protect(self, name: str) -> ProtectBackend:
         """Return the Protect backend registered for ``name``.
@@ -197,10 +235,7 @@ class ControllerRegistry:
                 "Enable the 'protect' module via MCP_UNIFI_MODULES_ENABLED."
             )
         try:
-            resolved = self.resolve_name(name)
-            if self.authority is not None:
-                self.authority.check_scope(resolved)
-            return self._protect_backends[resolved]
+            return self._protect_backends[self._usable_name(name)]
         except KeyError as exc:
             available = (
                 ", ".join(name for name in self.names() if name in self._protect_backends)
@@ -228,10 +263,8 @@ class ControllerRegistry:
                 "access_* fields in the controllers YAML)."
             )
         try:
-            resolved = self.resolve_name(name)
-            if self.authority is not None:
-                self.authority.check_scope(resolved)
-            return self._access_backends[resolved]
+            # Not _usable_name: Access has an API key of its own.
+            return self._access_backends[self.allowed_name(name)]
         except KeyError as exc:
             available = (
                 ", ".join(name for name in self.names() if name in self._access_backends)
@@ -331,7 +364,7 @@ def build_registry(
                 site=ctrl.site,
                 verify_ssl=ctrl.tls_verify,
             )
-            backends[ctrl.name] = RealBackend(client)
+            backends[ctrl.name] = RealBackend(client, write_api=ctrl.write_api)
 
         if ctrl.name in protect_overrides:
             protect_backends[ctrl.name] = protect_overrides[ctrl.name]
@@ -379,6 +412,7 @@ def build_registry(
         access_backends=access_backends,
         default_name=settings.default_controller or None,
         authority=authority,
+        unusable={c.name: c.api_key_problem for c in settings.controllers if c.api_key_problem},
     )
 
 
@@ -498,22 +532,8 @@ def register_modules(
 
 
 def _iter_registered_tools(mcp: FastMCP) -> list[Any]:
-    """Return the currently-registered tool objects.
-
-    Reads from ``_local_provider._components``, which FastMCP 3.4 keys by
-    ``"tool:<name>@..."``. Falls back to an empty list if the shape
-    changes across versions — tagging is best-effort and must not break
-    server construction.
-    """
-    provider = getattr(mcp, "_local_provider", None)
-    if provider is None:
-        return []
-    components = getattr(provider, "_components", None)
-    if components is None:
-        return []
-    return [
-        obj for key, obj in components.items() if isinstance(key, str) and key.startswith("tool:")
-    ]
+    """Return the currently-registered tool objects (:func:`registered_tools`)."""
+    return registered_tools(mcp)
 
 
 def _tool_names(mcp: FastMCP) -> set[str]:
@@ -521,8 +541,41 @@ def _tool_names(mcp: FastMCP) -> set[str]:
     return {getattr(t, "name", "") for t in _iter_registered_tools(mcp)}
 
 
+#: Words a tool name spells in lower case that read as acronyms (or with a
+#: fixed casing) in a title. Anything not listed is capitalised.
+_TITLE_WORDS: dict[str, str] = {
+    "ap": "AP",
+    "dhcp": "DHCP",
+    "dns": "DNS",
+    "iot": "IoT",
+    "ipv6": "IPv6",
+    "mdns": "mDNS",
+    "lan": "LAN",
+    "rssi": "RSSI",
+    "tx": "TX",
+    "vlan": "VLAN",
+    "wan": "WAN",
+    "wlan": "WLAN",
+    "wlans": "WLANs",
+}
+
+
+def tool_title(name: str) -> str:
+    """The human-readable title for a tool name: ``get_wan_ipv6`` -> ``Get WAN IPv6``.
+
+    MCP ``Tool.title`` (protocol revision 2025-06-18 and later) is what a
+    client shows a person. FastMCP falls back to ``str.title()`` of the name
+    when none is set, which spells ``create_vlan`` as "Create Vlan" and
+    ``get_wan_ipv6`` as "Get Wan Ipv6".
+    """
+    return " ".join(_TITLE_WORDS.get(word, word.capitalize()) for word in name.split("_"))
+
+
 def _tag_new_tools(mcp: FastMCP, *, module_name: str, existing: set[str]) -> None:
     """Tag every tool registered since ``existing`` with its module and write class.
+
+    Also gives each one its :func:`tool_title`, unless the tool set a title of
+    its own.
 
     Raises:
         UnclassifiedToolError: the tool declared no ``mutates`` value, or its
@@ -551,6 +604,8 @@ def _tag_new_tools(mcp: FastMCP, *, module_name: str, existing: set[str]) -> Non
         tags.add(module_name)
         if mutates:
             tags.add(MUTATING_TAG)
+        if not getattr(tool, "title", None):
+            tool.title = tool_title(name)
 
 
 __all__ = [
@@ -565,4 +620,5 @@ __all__ = [
     "build_registry",
     "register_modules",
     "resolve_backend",
+    "tool_title",
 ]

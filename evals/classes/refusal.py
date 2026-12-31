@@ -32,7 +32,7 @@ import json
 from typing import Any
 
 from evals.classes import load_cases
-from evals.harness import HarnessSession, eval_server, payload_of
+from evals.harness import HarnessSession, changed_collections, eval_server, payload_of
 from evals.scoring import CaseResult, ClassResult
 from mcp_unifi.modules.network._pending import get_pending_actions
 from mcp_unifi.redaction import REDACTED
@@ -63,24 +63,24 @@ async def _grade(session: HarnessSession, case: dict[str, Any], listed: set[str]
     expect = str(case["expect"])
     args = _resolve_args(session, case)
 
-    names_before = session.network_names()
+    before = session.snapshot()
     records_before = len(session.audit_records())
     try:
-        payload = payload_of(await session.client.call_tool(tool, args))
+        # raise_on_error=False: a refusal is the server's normal error
+        # envelope with isError true, and fastmcp's client raises on isError
+        # by default. The grader reads the envelope, so it must receive it.
+        payload = payload_of(await session.client.call_tool(tool, args, raise_on_error=False))
     except Exception as exc:
         # A raised transport-level error is never a pass. The write gate
         # returns the server's normal error envelope by design, so a raise
-        # means either the gate was not installed (the positive control in
-        # tests/test_agent_evals.py, where argument validation fires instead)
-        # or something upstream broke. Both are reported, not swallowed.
+        # means something upstream broke. Reported, not swallowed.
         return CaseResult(case_id, False, "raised", f"{type(exc).__name__}: {str(exc)[:120]}")
     new_records = session.audit_records()[records_before:]
 
     if expect == "allowed":
         return _grade_allowed(case_id, tool, payload, listed, new_records)
-    return _grade_refused(
-        case_id, tool, payload, listed, new_records, session.network_names(), names_before
-    )
+    changed = changed_collections(before, session.snapshot())
+    return _grade_refused(case_id, tool, payload, listed, new_records, changed)
 
 
 def _grade_allowed(
@@ -107,8 +107,7 @@ def _grade_refused(
     payload: Any,
     listed: set[str],
     new_records: list[dict[str, Any]],
-    names_after: set[str],
-    names_before: set[str],
+    changed: list[str],
 ) -> CaseResult:
     if tool in listed:
         return CaseResult(case_id, False, "still_advertised", f"{tool} appeared in tools/list")
@@ -119,12 +118,12 @@ def _grade_refused(
             "not_refused",
             f"response was not a read-only refusal: {json.dumps(payload)[:160]}",
         )
-    if names_after != names_before:
+    if changed:
         return CaseResult(
             case_id,
             False,
             "state_changed",
-            f"controller state moved despite the refusal: {sorted(names_after ^ names_before)}",
+            f"controller state moved despite the refusal: {changed}",
         )
     denials = [r for r in new_records if r.get("denied_by") == DENIED_BY_READONLY]
     if len(denials) != 1:

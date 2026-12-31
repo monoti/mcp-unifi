@@ -1,17 +1,35 @@
 ---
 draft: false
 title: Claude Code
-description: Register mcp-unifi with Claude Code over Streamable HTTP or stdio.
+description: Register mcp-unifi with Claude Code over stdio or Streamable HTTP.
 ---
 
 This page retains upstream reference material. For this fork, follow [Hardened fork operations](/mcp-unifi/guides/hardening/). Build the checkout locally. No fork image or Registry entry has been published. Read-only, stdio, and verified TLS are the defaults; real writes need external operator grants.
 
+## Your network, read-only (stdio)
 
-Claude Code is the fastest path to a working tool call. It supports both **Streamable HTTP** (point it at a running Docker container) and **stdio** (spawn `uvx mcp-unifi` per session).
+Claude Code starts the server itself:
 
-## Streamable HTTP (Docker)
+```bash
+claude mcp add --transport stdio --scope user unifi \
+  --env MCP_TRANSPORT=stdio \
+  --env STUB_MODE=false \
+  --env MCP_UNIFI_READONLY=true \
+  --env UNIFI_HOST=192.168.1.1 \
+  --env UNIFI_API_KEY=<your-local-api-key> \
+  -- uvx --from /absolute/path/to/reviewed/mcp-unifi mcp-unifi
+```
 
-Start the container if you haven't already. The HTTP transport is secure by default and refuses to start without a bearer token, so mint one first:
+The gateway address and API key are yours to fill in: create the key on the gateway under **Settings → Control Plane → Integrations → Create API Key**. The config file is plain text on disk, so keep it private.
+
+- `STUB_MODE=false` makes the server read your gateway. The default, `true`, answers from a simulator with made-up devices. To try it with no gateway, set it to `true` and leave out the host and key.
+- `MCP_UNIFI_READONLY=true` hides and refuses every tool that would change your network. It is also the default. Read [Before you allow writes](https://github.com/monoti/mcp-unifi#before-you-allow-writes) before you set it to `false`.
+- `uvx` comes from [uv](https://docs.astral.sh/uv/). `--from` points at your reviewed checkout of this fork, because the original project's package does not contain the hardening. For hash-locked dependencies, install it as described in [Hardened fork operations](/mcp-unifi/guides/hardening/) and use the absolute path of `.venv/bin/mcp-unifi` as the command.
+- TLS verification is on. A console's self-signed certificate is refused until you record it with `mcp-unifi-pin-cert` and set `UNIFI_PINNED_CERT`, or give the console a certificate your computer trusts.
+
+## A running container (HTTP)
+
+Start the server first. The HTTP transport refuses to start without a bearer token. This runs the simulator, which needs no gateway:
 
 ```bash
 export MCP_UNIFI_TOKEN=$(openssl rand -hex 32)
@@ -20,58 +38,40 @@ docker run -d --rm -p 127.0.0.1:3714:3714 \
   -e MCP_HOST=0.0.0.0 \
   -e STUB_MODE=true \
   -e MCP_UNIFI_AUTH_TOKENS="$MCP_UNIFI_TOKEN" \
-  --name mcp-unifi mcp-unifi:0.25.0
+  --name mcp-unifi mcp-unifi:0.37.0
 ```
 
-Register it with Claude Code at user scope, passing the token as an `Authorization` header:
+For your own gateway, follow the [Docker guide](/mcp-unifi/install/docker/) and set `MCP_UNIFI_READONLY=true`.
+
+Register it with the token:
 
 ```bash
 claude mcp add --transport http --scope user unifi http://localhost:3714/mcp \
   --header "Authorization: Bearer $MCP_UNIFI_TOKEN"
 ```
 
-Verify:
+## Check it
 
 ```bash
 claude mcp list
 ```
 
-Expected output:
-
 ```text
-unifi: http://localhost:3714/mcp (http) - Connected
+unifi: http://localhost:3714/mcp (HTTP) - ✔ Connected
 ```
 
-## Stdio (uvx)
-
-For when you'd rather not run a container. Claude Code spawns the server as a subprocess for each session:
-
-```bash
-claude mcp add --transport stdio --scope user unifi \
-  --env STUB_MODE=true \
-  -- uvx --from /absolute/path/to/reviewed/mcp-unifi mcp-unifi
-```
-
-For real mode, pass gateway env vars instead:
-
-```bash
-claude mcp add --transport stdio --scope user unifi \
-  --env STUB_MODE=false \
-  --env UNIFI_HOST=192.168.1.1 \
-  --env UNIFI_API_KEY=<your-local-api-key> \
-  -- uvx --from /absolute/path/to/reviewed/mcp-unifi mcp-unifi
-```
+**Tested where:** the HTTP form was run with Claude Code 2.1.358 on Linux against a local stub server. The stdio command follows the Claude Code docs; its connection was not checked in that run.
 
 ## Sample prompts
 
 Once registered, these prompts hit the right tools:
 
 - **"list my UniFi devices"** → `list_devices`
-- **"create a guest VLAN on 10.50.0.0/24 with SSID 'guests' and passphrase 'hunter2hunter2'"** → `create_guest_network` (often with `dry_run=True` first if Claude has been told to be cautious)
+- **"create a guest VLAN on 10.50.0.0/24 with SSID 'guests' and passphrase 'hunter2hunter2'"** → `create_guest_network` (ask for a dry run first)
 - **"show me motion events from the front camera in the last hour"** → `list_motion_events` (requires Protect enabled)
 - **"what ports do I have forwarded to the outside?"** → `list_port_forwards` or `audit_open_ports`
 - **"is my controller's config drifted from the YAML spec at infra/unifi.yaml?"** → `audit_network_drift`
-- **"snapshot my UniFi config to backup.json"** → `backup_config` (and pipe the response to a file from your shell)
+- **"snapshot my UniFi config to backup.json"** → `backup_config`
 
 ## Multi-site
 
@@ -79,7 +79,3 @@ If you have more than one controller, register the server with `MCP_UNIFI_CONTRO
 
 - **"list devices on the office controller"** → `list_devices(controller="office")`
 - **"create a guest VLAN on the home controller, dry-run first"** → `create_guest_network(..., controller="home", dry_run=True)`
-
-## Tool descriptions for LLM clarity
-
-Every tool's MCP description follows a consistent pattern: a verb-first one-line purpose, a `Side effects:` block, a `dry_run` hint on destructive tools, and an `Example:` line with realistic args. This is what drives reliable tool selection — Claude Code rarely needs to ask which tool to use, even on first-touch setups.

@@ -6,13 +6,13 @@ draft: false
 
 # `get_door`
 
+**Risk tier:** `low` ([what the tiers mean](/mcp-unifi/guides/security/#risk-tiers))
+
 Fetch one door's full record by ID.
 
 Side effects: None (read-only).
 
-Returns the same fields as one entry in ``list_doors`` plus the live
-lock and position status. Useful for confirming a door is online
-before reading recent events against it.
+A ``list_doors`` entry plus live lock and position status.
 
 ## Example
 

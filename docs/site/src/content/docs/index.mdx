@@ -11,18 +11,19 @@ hero:
       icon: right-arrow
       variant: primary
     - text: View on GitHub
-      link: https://github.com/pete-builds/mcp-unifi
+      link: https://github.com/monoti/mcp-unifi
       icon: external
 ---
 
-This page retains upstream reference material. For this fork, follow [Hardened fork operations](/mcp-unifi/guides/hardening/). Build the checkout locally. No fork image or Registry entry has been published. Read-only, stdio, and verified TLS are the defaults; real writes need external operator grants.
-
-
 import { Card, CardGrid } from '@astrojs/starlight/components';
 
-`mcp-unifi` is a [Model Context Protocol](https://modelcontextprotocol.io/) server for self-hosted UniFi gateways, built around the assumption that LLM-driven infrastructure calls need guardrails. Every destructive tool ships with a `dry_run` preview that returns the predicted change set without writing. Every call — preview or real — lands in a JSONL audit log with secrets scrubbed. Composite tools (e.g. "create an IoT VLAN with isolation rule") capture pre-state and roll back applied steps if any sub-step fails.
+This page retains upstream reference material. For this fork, follow [Hardened fork operations](/mcp-unifi/guides/hardening/). Build the checkout locally. No fork image or Registry entry has been published. Read-only, stdio, and verified TLS are the defaults; real writes need external operator grants.
 
-Beyond the safety substrate: **Network tools** for devices, VLANs, WLANs, firewall, switch ports, port forwards, DHCP reservations, AP groups, observability, Threat Management / IDS-IPS, Honeypot, and Teleport VPN, plus opt-in **Protect** (cameras, motion events, smart detections, recording config) and **Access** (doors, credentials, visitors, badge events, hubs / readers) modules. One container runs all three, and one process manages multiple UniFi sites in parallel via a `controller` parameter. The full, always-current tool list is in the [Tool Manifest](/mcp-unifi/tools/). Works on any UniFi OS gateway running UniFi Network 9.x or newer (UDM, UDM Pro, UDM SE, UCG-Fiber, UCG-Ultra, UDR, UDW, UniFi OS Server) using a local API key. Firewall reads cover both the legacy rulesets (`list_firewall_rules`) and the Zone-Based Firewall (`list_firewall_policies`, `list_firewall_zones`), and `audit_open_ports` checks both, so a site that has migrated to zones is not reported as having no firewall. Firewall writes (`create_firewall_rule` and friends) still target the legacy `/rest/firewallrule` API and do not create zone policies. No Site Manager or cloud account required.
+`mcp-unifi` is a [Model Context Protocol](https://modelcontextprotocol.io/) server for self-hosted UniFi gateways, built around the assumption that LLM-driven infrastructure calls need guardrails. Every tool that changes configuration has a `dry_run` preview that returns the predicted change and writes nothing. Every tool call, preview or real, is written to a JSONL audit log with secrets scrubbed. Composite tools (for example "create an IoT VLAN with an isolation rule") try to undo their own steps when one fails; the answer lists anything that was left behind or could not be confirmed.
+
+**Network tools** cover devices, clients, VLANs, WLANs, firewall, switch ports, port forwards, DHCP reservations, routing, events and IDS/IPS detections. **Protect** (cameras) and **Access** (doors, read-only) are opt-in. One process can manage several UniFi sites through a `controller` parameter. The [Tool Manifest](/mcp-unifi/tools/) lists every tool and is generated from the code.
+
+It targets UniFi OS gateways running UniFi Network 9.x or newer, with a local API key. No Site Manager or cloud account is required. The [Compatibility page](/mcp-unifi/reference/compatibility/) says which consoles it has been run on and what only tests cover.
 
 ## Install in 30 seconds
 
@@ -36,19 +37,21 @@ The HTTP transport refuses to start without a bearer token. All Docker / Helm ex
     export MCP_UNIFI_TOKEN=$(openssl rand -hex 32)
     docker run --rm -p 127.0.0.1:3714:3714 \
       -e MCP_TRANSPORT=streamable-http \
-  -e MCP_HOST=0.0.0.0 \
-  -e STUB_MODE=true \
+      -e MCP_HOST=0.0.0.0 \
+      -e STUB_MODE=true \
       -e MCP_UNIFI_AUTH_TOKENS="$MCP_UNIFI_TOKEN" \
-      mcp-unifi:0.25.0
+      mcp-unifi:0.37.0
     ```
 
     [Docker install guide →](/mcp-unifi/install/docker/)
   </Card>
 
   <Card title="Claude Desktop (.dxt)" icon="seti:download">
-    One-click install. Stdio transport, on-demand server.
+    A bundle you build on the computer that will run it. Stdio transport, on-demand server.
 
-    Download `mcp-unifi-<version>.dxt` from the GitHub release page and double-click.
+    ```bash
+    python scripts/build_dxt.py /tmp/mcp-unifi-dxt
+    ```
 
     [.dxt install guide →](/mcp-unifi/install/dxt/)
   </Card>
@@ -57,9 +60,7 @@ The HTTP transport refuses to start without a bearer token. All Docker / Helm ex
     Kubernetes deployment with multi-controller support.
 
     ```bash
-    helm repo add mcp-unifi \
-      https://pete-builds.github.io/mcp-unifi/
-    helm install unifi mcp-unifi/mcp-unifi \
+    helm install unifi charts/mcp-unifi \
       --set auth.tokens=$(openssl rand -hex 32)
     ```
 
@@ -67,10 +68,11 @@ The HTTP transport refuses to start without a bearer token. All Docker / Helm ex
   </Card>
 
   <Card title="uvx / pipx" icon="seti:python">
-    Quick one-off runs straight from GitHub.
+    Quick stdio runs from the reviewed checkout.
 
     ```bash
-    uvx --from /absolute/path/to/reviewed/mcp-unifi mcp-unifi
+    MCP_TRANSPORT=stdio uvx --from \
+      /absolute/path/to/reviewed/mcp-unifi mcp-unifi
     ```
 
     [uvx install guide →](/mcp-unifi/install/uvx/)
@@ -81,7 +83,7 @@ The HTTP transport refuses to start without a bearer token. All Docker / Helm ex
 
 <CardGrid>
   <Card title="Safety primitives" icon="approve-check">
-    `dry_run=True` on every destructive op returns the predicted change set without writing. Composites capture pre-state and roll back applied steps on partial failure. Every tool call lands in a JSONL audit log with secrets scrubbed.
+    `dry_run=True` on every tool that changes configuration returns the predicted change without writing. Composites try to undo their own steps when one fails, and list what is left. Every tool call is written to a JSONL audit log with secrets scrubbed.
   </Card>
 
   <Card title="Single image, multi-controller" icon="seti:config">
@@ -89,7 +91,7 @@ The HTTP transport refuses to start without a bearer token. All Docker / Helm ex
   </Card>
 
   <Card title="API-key-first auth" icon="seti:lock">
-    Uses the local API key from Settings → Control Plane → Integrations. No username/password storage, no cloud account, no Site Manager dependency.
+    Uses the local API key from Settings → Control Plane → Integrations. No cloud account and no Site Manager dependency. A console login is optional and used only for UniFi OS details such as console firmware.
   </Card>
 
   <Card title="Network + Protect + Access" icon="puzzle">
@@ -97,7 +99,7 @@ The HTTP transport refuses to start without a bearer token. All Docker / Helm ex
   </Card>
 
   <Card title="Supply-chain hardened" icon="rocket">
-    Cosign-signed images, CycloneDX SBOM per release, GitHub-attested build provenance, hash-locked Python deps, non-root read-only container.
+    Hash-locked Python dependencies, a digest-pinned base image, actions pinned by commit, and a non-root read-only container. This fork has published no image or release.
   </Card>
 </CardGrid>
 
@@ -112,7 +114,7 @@ The HTTP transport refuses to start without a bearer token. All Docker / Helm ex
              │ stdio  /  Streamable HTTP     │
              ▼                               ▼
         ┌────────────────────────────────────────────────┐
-        │  mcp-unifi server  (FastMCP, Python 3.14)      │
+        │  mcp-unifi server  (FastMCP, Python 3.13)      │
         │  ┌───────────────────────────────────────────┐ │
         │  │  Tool dispatcher (per-module)             │ │
         │  ├───────────────┬──────────────┬────────────┤ │

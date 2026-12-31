@@ -17,10 +17,1212 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Bring in releases 0.26.0 to 0.37.0 of the original project and the three commits after 0.37.0. Where the two sides differ, the fork's read-only, stdio, loopback, verified TLS, and operator-grant rules stay in force:
+  - `MCP_UNIFI_APPROVAL=elicit` and `MCP_UNIFI_POLICY_FILE` run in front of the operator grant. Neither replaces it, and controller scopes still apply.
+  - A firmware update job uses one grant from start to finish. The job ends with its own journal outcome.
+  - Audit records use the original project's hash-chained format. Their `error` field now holds the server's own message in place of a fixed sentence. Text written by a controller is still left out, apart from its error code.
+  - `mcp-unifi-replay` against the simulator allows writes unless `MCP_UNIFI_READONLY` is set explicitly.
 - Clarify that backend cancellation with a durable uncertain outcome preserves healthy authority and requires fresh approval. Interrupted completion logging still blocks later writes. Verify approved simulator mutations against exact controller paths, commands, and targets.
 - Document stopped-writer history preservation, outcome inspection, explicit new-generation recovery, and local desktop installation. Existing writable deployments require the new identity, scope, grant, journal, and audit configuration.
 
-## [Unreleased]
+### Fixed
+
+- **A cancelled recorder of unanswered approval questions starts again by itself (#292).** With `MCP_UNIFI_APPROVAL=elicit`, a background task writes an audit record for each question nobody answers. If that task was cancelled while the server kept running, the records waited until the next tool call. It now tries again after 30 seconds.
+
+## [0.37.0] - 2026-12-29
+
+> **A reliability release.** A failed read no longer looks like "nothing there", a change that was cut off finishes or rolls back, and secrets nobody has listed yet are hidden. Tested against the simulator and mocked controllers; only read calls and secret hiding have been checked on a real console, with 0.36.2.
+>
+> **Behaviour changes to check before upgrading:**
+> - Some reads that answered with an empty list or "off" now return an error, because the server did not get a usable answer.
+> - Any field whose name starts with `x_` is hidden unless it is known to be public. A network restored from a backup with an unlisted `x_` field comes back disabled, with a warning.
+> - `.env.example` sets `MCP_UNIFI_READONLY=true`. The server's own default is still `false`, so an existing setup does not change.
+> - The Claude Desktop bundle writes its audit log to a new place.
+> - The startup log line names three fields differently.
+
+### Security
+
+- **A secret field that is not on the list yet is hidden too (#353).** The leaks fixed in 0.36.2 came from field names missing from a list. Now every field whose name starts with `x_`, the controller's mark for a secret, is hidden unless it is known to be public, and text that holds a private or pre-shared key is hidden in any field except `name`, `note` and `description`. Such a hidden value cannot be written back.
+- **An API key that contains a line break is no longer quoted in tool errors (#344).** It is set aside at startup, and the warning and the tool error name the setting only.
+- **The Claude Desktop bundle ships the same locked dependencies as the image (#349).** It was built from the newest versions on release day. The workflows that build and publish a release also pin every GitHub Action by commit SHA, and check `mcp-publisher` against a fixed SHA-256 (#339, #349).
+- **The documented `cosign` check accepts only this project's release workflow (#349).** The old pattern also matched other repositories of the same owner. The security guide now also shows how to check the image with `gh attestation verify`.
+
+### Added
+
+- **`mcp-unifi-check` tests the connection to your gateway (#344).** For each controller it checks reachability, TLS, the API key, the site and the Network version, with read requests only, and prints the fix for each failure. In the container: `python -m mcp_unifi.cli.check`.
+- **Startup warnings for settings that cannot work (#344):** a port or path in a host, a misspelled `MCP_UNIFI_*` or `UNIFI_*` variable, an unknown field in the controllers file, and the Access module without a hub.
+- **Record a console for the tests (#348).** `scripts/probe_integration_api.py --capture --console MODEL` prints a sanitised, read-only recording that can be added to the test suite. See `docs/compatibility-testing.md`.
+
+### Changed
+
+- The Claude Desktop bundle writes its audit log to `~/.mcp-unifi/audit.jsonl` instead of the folder Claude Desktop starts it in (#345). Your old log is not moved: it stays in the old folder, and the new file starts a new chain. To check both, run `mcp-unifi-audit-verify` with the old file first and the new file second (it comes with a `pipx` or `uvx` install, not with the bundle).
+- `https://`, a trailing slash and surrounding whitespace are removed from a controller's host, and surrounding whitespace from API keys (#344).
+- Most configuration errors at startup print their message without a traceback (#344).
+- The FastMCP banner, and the pypi.org version check it made on every start, are off (#344). Set `FASTMCP_SHOW_SERVER_BANNER=true` to bring them back.
+- The startup log line reports `key_set`, `access_key_set` and `os_pass_set` in place of `api_key_set`, `access_api_key_set` and `os_password_set`, whose values the log always hid (#344).
+- `.env.example` sets `MCP_UNIFI_READONLY=true` for new installs (#344).
+- **Documentation corrected against the code (#340).** The README is half as long. New pages: Compatibility, Troubleshooting, Codex, and any MCP client. The Claude Desktop and Cline HTTP instructions did not work and are replaced. Claims that every changing tool has a dry run, or that a person approves high risk changes by default, are corrected.
+- **Issue forms ask for what bugs depend on (#343):** the console model, UniFi OS and Network versions and the MCP client. A new form collects results from consoles the project has not been run on.
+
+### Fixed
+
+Reads that gave a wrong answer (#347):
+
+- Network and Protect list reads return an error, not an empty or wrong result, when the reply is not a list.
+- `list_motion_events` and `list_smart_detections` no longer answer `[]` when only the newest 1,000 events were checked and none matched.
+- `list_doorbell_messages` says when the Protect API does not mark doorbells, instead of listing none.
+- An unreadable Integration API site list no longer counts as a site without zones.
+- `get_gateway_stats` works on a UXG gateway (#341).
+- `diagnose_site` names `start_firmware_update` instead of saying there is no upgrade tool.
+
+Changes that were left half done or misreported (#341):
+
+- A client timeout or cancel in the middle of a composite tool, `restore_config` or `provision_camera` no longer leaves the change half applied. It finishes or rolls back.
+- Parallel changes to switch ports, AP radios or honeypots on one controller no longer overwrite each other.
+- Protect settings that the camera record does not show are reported as not confirmed instead of applied.
+- `set_threat_management` and `set_teleport_enabled` no longer report "off" after a successful change with an empty reply (#347).
+- More uncertain writes are reported as "outcome unknown": a Protect 502 or 504, a success status with a non-JSON body, and an Integration API create that returns no id.
+- An Integration API update that landed is no longer reported as failed or "not found" when the read after it fails.
+- `rollback_complete` is false when a created record came back without an id.
+- `restore_config` deletes or names a network or WLAN that it created but could not read back.
+- `provision_camera` no longer says "restored" for a setting that had no earlier value.
+
+Audit log and approval:
+
+- **One audit record that cannot be written no longer holds up the others (#292, #337).** With `MCP_UNIFI_APPROVAL=elicit`, each approval question nobody answers is recorded in the audit log. If one of those records failed every time, the server kept retrying it first and never wrote the rest. A failed record now goes to the back of the line, so the others are written on the next try, 30 seconds later.
+- **A full disk no longer hides the first audit record written after it (#339).** The record starts on its own line instead of joining the cut-off one.
+- **The syslog audit sink reports records it could not send (#339).** With no socket, as in the container image, every record was lost and still counted as written. The documented `host:port` address now works, over UDP.
+- **The approval prompt names the settings the agent left out (#339)** (`MCP_UNIFI_APPROVAL=elicit`), with the default the tool uses, such as `src="any"` on a port forward. For a new firewall rule or policy, it also names each match field with no limit, such as the source address.
+
+### Dependencies
+
+- Lockfiles recompiled: anyio 4.17.0.
+
+### Internal
+
+- CI fails when a change removes, renames or narrows a released tool or parameter (#350).
+- Tests compare the simulator with the real client (#346).
+- Agent evals end as passed, failed, incomplete, unconfigured or skipped, so an unconfigured weekly run no longer looks like a pass. Six multi-step classes and spending caps are new (#342). No live model run has been made yet.
+
+## [0.36.2] - 2026-12-29
+
+> **Upgrade if your controller has a VPN client network, a Dynamic DNS entry with a custom URL, a WEP WLAN, a remote syslog key, or a shared Protect camera.** Then replace those secrets and look for old copies: see advisory [GHSA-4m28-37x9-jf5x](https://github.com/pete-builds/mcp-unifi/security/advisories/GHSA-4m28-37x9-jf5x).
+
+### Security
+
+- **Some secrets were returned in clear.** Tool responses and the audit log hid most keys, but not these: the config file of an OpenVPN or WireGuard client network (it can hold the private key), a WEP key, a device's remote syslog key, the public share link of a Protect camera, and a secret inside a custom Dynamic DNS update URL. They are now hidden. Old audit logs and saved backups can still hold them.
+- **A Dynamic DNS `server` now shows only its host**, for example `ddns.example.net/[REDACTED]`. A value with no well-formed host, or one that contains `@`, is hidden whole.
+- **A hidden value can no longer be written back as the real one.** An agent that read `[REDACTED]` and sent it back could set it as the Dynamic DNS password, WiFi passphrase or VPN key. The Dynamic DNS, WLAN and VLAN tools and the IoT and guest network tools now refuse the marker.
+- `restore_config` restores a network or WLAN whose secret was hidden as disabled, as before. This now includes VPN client networks and WEP WLANs.
+
+### Dependencies
+
+- fastmcp 4.2.10, mcp 2.4.0, uvicorn 0.58.0, pyyaml 6.0.5, python-multipart 0.0.37.
+- Lockfiles recompiled: annotated-types 0.9.0, caio 1.0.1, httpcore2 2.18.4, httpx2 2.18.4, sse-starlette 5.0.0, uncalled-for 0.8.0.
+
+## [0.36.1] - 2026-12-24
+
+> **If you use `MCP_UNIFI_APPROVAL=elicit`, upgrade.** The approval prompt now shows the passphrase or password you are approving. The default `token` mode has no prompt. `audit_open_ports` counts port forwards correctly on Network 11 in both modes.
+
+### Security
+
+- **The approval prompt shows the passphrase you are approving (#328).** With `MCP_UNIFI_APPROVAL=elicit`, the prompt masked every secret, so it looked the same whichever WiFi passphrase or provider password the agent sent. A misled agent could get a key of someone else's choosing approved. The prompt now shows each secret the agent sent, including those in a `restore_config` backup, and says the agent chose them. Secrets read from the controller stay masked, and the audit log masks both. The default `token` mode has no prompt and is unchanged.
+
+### Fixed
+
+- **`audit_open_ports` recognises port-forward policies on Network 11 (#327).** The controller copies each port forward into a firewall policy. On Network 11 the policy's `origin_id` matches no field of the forward, so every forward was counted twice and `port_forward_mirror_policies` was 0. Without an id match, a policy is now tagged when it opens the same host, port, protocol and sources as an active forward. One that opens more, or that a disabled forward could own, is still reported as a finding.
+
+### Dependencies
+
+- Lockfiles recompiled: cyclopts 5.10.0, httpcore2 2.18.2, httpx2 2.18.2, rpds-py 2026.12.2.
+
+## [0.36.0] - 2026-12-23
+
+> **A hardening release.** Tighter limits on what one call can make the server do or write, an audit log that records every call it should, stricter startup checks, and truthful reports when the outcome of a write is unknown.
+>
+> **Behaviour changes to check before upgrading:**
+> - The audit log cuts very long values, and no longer keeps very large results whole.
+> - Changes are refused while the audit sink is stalled (#292).
+> - A token list entry holding a line break, or a space in its token, refuses startup.
+> - With no tokens configured, a browser page on a host name is refused unless its origin is listed in `FASTMCP_HTTP_ALLOWED_ORIGINS`.
+> - A call that returns an error is now recorded as a failure.
+
+### Changed
+
+- **Audit records say when a call failed.** A tool that returns the error envelope (the controller rejected the request, a composite step failed, an id was not found) is now recorded with `success: false` and the envelope's message in `error`, and its trace span with `mcp.tool.outcome: "error"`, matching the result's `isError`. Before, it was recorded `success: true` because the tool body returned, so a rejected write read as a successful one. The envelope is still kept in `result`. `denied_by` is unchanged: still empty for a call that was made. If you count failures from the audit log, expect more of them.
+- **Tool descriptions cost a third less.** With the default Network module, `tools/list` drops from 198,795 to 147,504 bytes (descriptions 98,058 to 58,514). Every description keeps what an agent needs to act safely: whether the tool changes anything, what `dry_run` does and its default, the token or elicit approval step, rollback, refusals and data-loss warnings, and the return shape. Repetition, history and implementation notes are gone; the full `restore_config` plan rules moved to a new Backup and Restore guide on the docs site. Tool names, parameter names, types, defaults and bounds, and annotations are unchanged (parameter descriptions were trimmed too), and every tool's first line is the same. `scripts/measure_tool_surface.py` reports the cost; `tests/test_tool_descriptions.py` now caps description length.
+- **FastMCP internals live in one module.** The two private FastMCP functions the approval gate validates arguments with, and the private registry the module loader reads to tag tools, are now used only through `src/mcp_unifi/_fastmcp_compat.py`. A FastMCP upgrade that removes one stops the test run at import, naming the compat module's import line; `tests/test_fastmcp_compat.py` also pins how each is called and fails any other module that starts reaching into FastMCP privately. No behaviour change.
+
+### Fixed
+
+- **Tighter bounds on two inputs.** `audit_network_drift` now refuses a spec that expands far beyond its own size through anchors and aliases (modest anchor use still works), or is nested too deeply to read. Cleaning many dictionary keys that reduce to the same text now takes time in proportion to their number.
+- **The audit log records every call it should, in a bounded size.** A call whose arguments or result are nested very deeply, or hold a number too long to write, is recorded with a note in place of the value. A string longer than 16 KiB is cut, with its length and SHA-256, and `args` or `result` over 256 KiB is replaced by a note with its size and SHA-256. `mcp-unifi-replay` skips a record whose arguments were cut or left out. A call cancelled while an approval prompt is open (`MCP_UNIFI_APPROVAL=elicit`) is now recorded, and its queued action is dropped. **Behaviour change:** very large read results are no longer kept whole in the audit log.
+- **Stricter checks at startup and on an open server.** A token list error no longer quotes any of the configured text, and an entry holding a line break, or a space in its token, is refused (entries are separated by commas). With no tokens configured (`MCP_UNIFI_AUTH_REQUIRED=false`), a browser request from a page on a host name is refused unless the origin is listed in `FASTMCP_HTTP_ALLOWED_ORIGINS`; pages on `localhost` or an IP address, and clients that send no `Origin`, are unaffected. The approval prompt now says that a target's name is only a label.
+- **A hung audit sink no longer hangs the server (#292).** A write to the audit sink that never returned (an audit file on a hung NFS mount) held a lock that every later audited call waited on, forever. A change a write tool made had already reached the controller by then, so its caller saw a hang after the fact and could retry it. Now one writer task writes records in the order they were made and is never cancelled, so the hash chain keeps its order. Each call waits at most 10 seconds for its own record, then carries on while the record stays queued. Once a write has run past that bound the audit log counts as stalled: calls stop waiting on it, and tools that change state are refused before they reach the controller, with the same error envelope as the read-only gate and `denied_by: "audit"`. The same refusal applies once 900 records or about 29 MiB are waiting. The check runs last, beside the tool, so with `MCP_UNIFI_APPROVAL=elicit` a person can approve a change that is then refused this way; the record names the audit log, not the approval. Read tools keep working. At most 1000 records or 32 MiB wait (a camera snapshot record can be megabytes); past that a record is dropped and left as a gap that `mcp-unifi-audit-verify` reports. On shutdown the server and `mcp-unifi-replay` write what is still queued, unless a write hangs. `/health` reports `audit.stalled`, `audit.backlog`, `audit.backlog_bytes` and `audit.dropped`. A sink that fails outright (disk full, permission denied) behaves as before: the failure is logged, the record reads as missing, and calls carry on. Not covered: the server's own log lines still go to stderr from the event loop, so a stderr pipe that stops draining blocks the server as it did before.
+- **A write whose outcome is unknown is no longer reported as a failure.** A create, update or delete that timed out or lost its connection after the request was sent was reported as a plain "transport error" by the Network, Protect and Access clients (the Integration API already said the outcome was unknown). Every client now says the outcome is unknown and marks the error so the tools act on it. `create_iot_network`, `create_guest_network` and `provision_homelab_service` no longer roll back around such a step: rolling back could delete the network a WLAN that did land points at, or leave a port forward open while reporting a clean rollback. They stop, roll nothing back, and return `outcome_unknown` naming the step, with `partial` listing what exists. `restore_config` does the same, naming the action in `outcome_unknown`. `start_firmware_update` no longer stops with "the rest were not touched" while a device it may have started is flashing: it watches the device, which settles the outcome, and never sends the command twice. A write answered 502 or 504 by the UniFi OS proxy is treated the same way. A connect failure (refused, connect or pool timeout, a failed proxy tunnel) still means nothing was sent, and a query sent as a POST (system log, flows, sessions, speedtest history) that times out is a failed read.
+- **Composite failures say whether rollback finished.** Failure envelopes from the three composites and `restore_config` carry `rollback_complete`, false when any rollback step left something on the controller.
+- **A refusal sent with HTTP 200 is an error, not an empty answer.** A legacy Network response with `meta.rc: "error"` and an Access response whose `code` is not `SUCCESS` now raise. Before, the empty `data` beside them read as "no firewall rules", "0 expiring credentials", or a created record of `{}`.
+- **List reads that answer something other than a list raise.** The v2 reads behind `list_firewall_policies`, `list_firewall_zones`, traffic rules and routes, content filters, AP groups and anomalies turned any non-list body into `[]`, so `audit_open_ports` could report a clean WAN off a failed read (the class of #112). A `{"data": [...]}` wrapper is now read; anything else raises.
+- **Paged lists are read whole or not at all.** The Integration API list behind zone policies stopped at the first page when `totalCount` was missing (200 of 201 policies, and `restore_config` would then plan a duplicate create) and paged without limit against a console that ignored `offset`. It now reads until a short page, raises on a repeated page, and stops at 50 pages with an error. Access list reads followed no `pagination` at all; they now follow `page_num` and `page_size` up to `pagination.total` (or the event limit), and raise rather than return part of a list. A refusal echoing a submitted secret is described the way an HTTP error is, with the secret masked. The Access paging parameters are inferred from the response and not verified on a hub that pages.
+
+### Dependencies
+
+- Lockfile recompiles (#302, #305, #313, #318, #324), python-minor-patch group (#309, #315), opentelemetry (#310, #316), GitHub release action (#317), docs site (#308, #314, #319, and css-select 7 in #324).
+
+
+## [0.35.0] - 2026-12-06
+
+> **Update every access point and switch on one approval.** A new background job updates all adopted access points and switches that have firmware waiting, access points first, one at a time, after a single approval of the device list, and reports each device's final version. Camera firmware can now be read, but not started (no Protect API can start it).
+>
+> **Behaviour changes to check before upgrading:** none. Three tools are added; no existing tool changes.
+
+### Added
+
+- **Rolling firmware update on one approval.** `start_firmware_update` updates every adopted access point and switch that has firmware waiting, access points first, one at a time, after a single approval of the device list (one `confirm_destructive_action` in the default token mode, one prompt with `MCP_UNIFI_APPROVAL=elicit`, opt-in). Each device takes the firmware the controller offers on its turn; the job runs in the background on the server, waits for each device to come back online on a new version (20-minute deadline), stops at the first failure, and reports each device's final version, flagging any that differ from the version offered at approval. Gateways are listed, not updated. `get_firmware_update_status` reports progress and the summary. Risk `critical` (ADR 0012). (#296)
+- **`list_camera_firmware`** (Protect): each camera's firmware, latest firmware, update waiting, updating now. Report only: no Protect API can start a camera update. Needs the protect module; firmware state needs `protect_api="internal"`. (#296)
+
+## [0.34.0] - 2026-12-05
+
+> **A person can approve the risky changes, when you turn it on.** Approval by MCP elicitation is new and opt-in: with `MCP_UNIFI_APPROVAL=elicit`, high and critical changes ask the person through their MCP client before they run. An operator can narrow each client with a policy file, approvals are recorded in the audit log, and two new tools read and change which mDNS services the gateway forwards between networks.
+>
+> **Behaviour changes to check before upgrading:** none for clients that worked on 0.33.0. `MCP_UNIFI_APPROVAL` defaults to `token`, the same preview and `confirm_destructive_action` handshake as before. One configuration case refuses startup: a policy file entry keyed by `client-N` for a bare token (the policy file itself is new and opt-in).
+
+### Added
+
+- **mDNS proxy tools.** `get_mdns_settings` (read-only, low) shows the gateway's mDNS reflector: `mode` (`auto`, `all` or `custom`), the predefined and custom service lists, and network coverage from all three places a controller keeps it (the Network 11 v2 `global/config/network` object, the setting's own mirror, and each LAN's `mdns_enabled` flag), with `sources_agree` (null when fewer than two sources report) because on Network 11.0.99 they disagree. `set_mdns_services` (high) adds or removes custom service types such as `_home-assistant._tcp`. It recomputes the list from a fresh read at apply time so every existing service is kept, refuses `all` and unknown modes, changes `auto` to `custom` only with `switch_to_custom=True` and only when the controller lists its predefined services (all of which are kept), refuses a confirm whose mode change differs from the preview, serializes confirmations per controller, defaults to a dry run showing the full before and after state, and reads the write back, erroring if the controller answered ok without storing it. It never changes which networks are covered. Setting shape probed read-only on a UCG-Fiber (Network 11.0.99). (#295, #299)
+- **Approval by elicitation, opt-in (`MCP_UNIFI_APPROVAL=elicit`).** With it set, a `high` or `critical` tool runs only after an explicit yes from the person through the MCP client, on both protocol eras (pushed `elicitation/create` up to 2025-11-25; `InputRequiredResult` and retry on 2026-07-28) and both transports. Decline, cancel, no answer in 5 minutes, a malformed answer, a client without the elicitation capability, or an expired, replayed or mismatched approval refuse with `denied_by: "approval"`. Dry runs and low and medium tools are not asked about; read-only mode and client scoping refuse first. Headless clients answer cancel and are refused, so leave this off for clients that cannot show the question. In this mode deletes, `restore_config`, `set_guest_portal` and `set_mdns_services` ask the person with the resolved target in the prompt and run in the same call, and `confirm_destructive_action` is refused. ADR 0014 supersedes ADR 0004. (#284, #298)
+- **The approval prompt is built to be read, not trusted.** Every value is shown whole and losslessly (invisible and control characters as escapes), secrets are masked leaf by leaf, and the prompt names the controller the call resolves to; a change too large to show (over 32 values per block or a prompt over 24,000 characters) is refused unasked. Schema-invalid and unknown-tool calls get their ordinary refusal and are never turned into a question, and an unanswered question is recorded once as `denied_by: "approval"` under the preview's `operation_id`. (#284)
+- **Per-client policy file** (`MCP_UNIFI_POLICY_FILE`, opt-in). Per client id: `controllers` (allowlist, checked against the controller a call resolves to, including the default when `controller=` is omitted), `max_risk` (`low`, `medium`, `high`, `critical`), `allow` and `deny` tool lists. Every field only narrows; deny wins over allow; `allow` never lifts `max_risk`; a client with no entry gets the `default` entry, or is refused everything when there is none. Refused tools are hidden from `tools/list`, refused calls get the same message as a scope refusal and are audited with `denied_by: "policy"` and the entry and rule that fired. Runs after module scope and before read-only mode. A missing, malformed or inconsistent file (unknown tool, controller, tier, or with auth on, client id) refuses startup with a message that names the location, never a value. ADR 0015. (#283)
+- **A person's approval is recorded in the audit log.** Under `MCP_UNIFI_APPROVAL=elicit`, the record of a high or critical change that ran after the person said yes carries `approved_by: "elicitation"`. It is `null` on everything nobody was asked about, and on every call in the default `token` mode. `jq 'select(.approved_by)' audit.jsonl` lists the approved changes. Records written before this field read as not approved. (#294)
+
+### Changed
+
+- **`MCP_UNIFI_APPROVAL` defaults to `token`**, so an upgrade from 0.33.0 keeps the preview and `confirm_destructive_action` handshake. A start in `token` mode, default or set explicitly, logs one INFO line saying the handshake is ceremony, not consent, and naming the `elicit` opt-in. (#284, #298)
+- `MCP_UNIFI_APPROVAL` is configurable from `.env.example`, the Desktop bundle form (`manifest.json`), the Helm chart, `server.json` and `smithery.yaml`. (#284, #298)
+- Server instructions say that with `MCP_UNIFI_APPROVAL=elicit` high and critical changes ask the person first, and not to retry a refusal unasked. (#284, #298)
+- **A policy file entry keyed by `client-N` for a bare token refuses startup.** That id is the token's position in the list and moves when a token is added or reordered, which would move the entry to another client. Name the token (`name:token`, or `MCP_UNIFI_CLIENT_ID` for a token file) and key the entry by the name. (#294)
+
+### Dependencies
+
+- Lockfile recompiles (#282, #290, #291, #293), python-minor-patch group (#287), opentelemetry-exporter-otlp-proto-http (#289), python base image digest (#285), GitHub Actions minor and patch group (#288), docs site Starlight (#286).
+
+## [0.33.0] - 2026-11-29
+
+> **Cheaper to read, harder to steer.** Every tool now declares a risk tier,
+> controller text is neutralised before an agent reads it, and responses are
+> smaller: minified JSON, compact device and client lists by default, server
+> instructions, titles, and schema enums and bounds.
+>
+> **Behaviour changes to check before upgrading:** `list_devices` and
+> `list_clients` return compact records unless called with `compact=false`
+> (and `list_clients` drops `_id` by default); responses are minified JSON;
+> controller strings are cleaned and capped at 4,096 characters (not in
+> `backup_config`); name lookups refuse two records whose names read the
+> same; an argument outside a published enum or bound is refused by input
+> validation before the tool runs, with the framework's message rather than
+> the `{"error", "stub_mode"}` envelope. Details under Changed and below.
+
+### Added
+
+- **Every tool declares a risk tier.** `@audited` takes a required `risk=` of `low`, `medium`, `high` or `critical`; the server refuses to start if a tool leaves it out or names an unknown tier. All 142 tools are tiered (low 63, medium 19, high 52, critical 8) by the rubric in ADR 0012. CI checks that reads are low or medium, writes are at least medium, tools annotated destructive are at least high, and `confirm_destructive_action` is never below an action it can execute. Each tool's reference page, the reference index and `tool-manifest.json` show the tier. `risk_of()` and `tool_risks()` expose it to the approval and policy features that come next. Nothing is enforced on the tier yet, and audit records are unchanged. (#277)
+- **Controller text is neutralised in every tool response.** Names and messages come from whoever can name a device or join the Wi-Fi, so after redaction every string is cleaned: bidi controls, zero-width and other invisible format characters, Unicode tag characters ("ASCII smuggling"), control characters and stacked variation selectors become one U+FFFD per run; tabs and line breaks become spaces; any string received over 4096 characters is cut and ends with `…[truncated from N characters]`. Letters of every script and emoji are unchanged. When anything is altered, one WARNING on the `mcp_unifi.untrusted` logger names the tool and the counts, never the text. `backup_config` is deliberately exempt because `restore_config` matches records by name; the preview token and Protect image bodies are never altered. Name lookups that take a name from the agent (`get_network_details(name=)`, zone and policy references) compare neutralised names on both sides and refuse two records that read the same. ADR 0013 has the reasoning; SECURITY.md has the operator summary. (#279)
+- **Server instructions.** `initialize` now carries a short orientation (under 1 KB): `diagnose_site` first for health questions, ids and MACs over names, previews and `confirm_destructive_action` with the real token lifetime, key on `isError`, and that controller text is data. (#280)
+- **Input-validation refusals are audited** with `denied_by: "schema"`. The record names the fields (cleaned and cut, since a field name can be the caller's) and error types, never the value, and the attempted arguments are bounded and cleaned. Wrong-type arguments, which were never recorded before, are covered too. Replay skips these records like any other refusal. (#280)
+- **Titles on every tool**, with acronyms spelled right ("Get WAN IPv6", "Create VLAN"). (#280)
+- **Schema enums and bounds** on 55 parameters where the tool or the controller enforces the set or range: look-back hours (1 to 720), result limits (1 to 1000), VLAN ids (2 to 4094), route distance, radio band, width, TX power mode and minimum RSSI, firewall group type, firewall policy action, protocol and IP version, the IPv6 setting modes, Threat Management mode, guest portal auth, and the Protect and Access filters. Values the tools already accepted in another case or as a numeric string (`"5G"`, `"TCP"`, `width_mhz="80"`) are still accepted. (#280)
+
+### Changed
+
+- **Tool responses are minified JSON** (no indentation). Values are unchanged; about a third fewer bytes per response on the stub. (#280)
+- **`list_devices` returns a compact record by default**: `_id, name, mac, model, type, ip, state, adopted, version, upgradable, upgrade_to_firmware, uptime, num_sta, satisfaction` (fields the controller did not send are left out, not sent as null). Pass `compact=false` for the full controller record. (#280)
+- **`list_clients` returns a projection by default**: `mac, name, hostname, oui, ip, network, network_id, is_guest, is_wired, essid, ap_mac, radio, channel, signal, satisfaction, sw_mac, sw_port, uptime, last_seen, blocked, use_fixedip, fixed_ip, note, tx_bytes, rx_bytes` (fields the controller did not send are left out). Pass `compact=false` for the full record. (#280)
+- An argument outside a published enum or bound is refused by input validation before the tool runs: the error is the framework's validation message (`isError: true`), not the `{"error", "stub_mode"}` envelope. `set_threat_management(enabled=false)` with an unknown `mode`, `set_lan_ipv6` with `prefix_id` below -1, and `set_radio_min_rssi` with a positive `rssi_dbm` were ignored before and are now refused. (#280)
+
+### Fixed
+
+- An unknown `controller` no longer wraps its error message in an extra pair of quotes. (#280)
+
+## [0.32.0] - 2026-11-29
+
+> **Errors you can trust, and an audit log you can check.** Every failure and
+> refusal now sets `isError: true`, and every audit record can be tied to the
+> change it belongs to and checked for edits.
+>
+> **Behaviour changes to check before upgrading:** clients whose MCP library
+> raises on `isError` (fastmcp's `Client.call_tool` does by default) will now
+> see an exception where they used to get a result carrying the error
+> envelope, and need `raise_on_error=False` to read it. The audit `schema`
+> field moves from `"1"` to `"2"`; existing logs are never rewritten. Details
+> under Changed.
+
+### Added
+
+- **Audit records can be followed and checked.** Every audit record now carries a unique `event_id` and an `operation_id`. A destructive preview and the `confirm_destructive_action` that executes it share one `operation_id`, so `jq 'select(.operation_id == "…")'` returns the whole change in order. Each record also carries `prev_hash` and `hash`, forming a SHA-256 chain, and the new `mcp-unifi-audit-verify` command checks it. Within one segment, an edited, removed, reordered or inserted record is detected, unless whoever changed the file also recomputed the hashes. Not detected: records removed from the end of a segment or the end of the file, a removed, duplicated or reordered whole segment or whole rotated file, a full rewrite. Exit codes: 0 verified, 1 break, 2 usage, 3 verified with warnings (needs a look; not a pass, not proof of tampering). ADR 0011 has the reasoning. (#272)
+
+### Changed
+
+- **Every tool failure and every refusal now sets `isError: true`.** Tool errors and read-only refusals used to return the `{"error": ..., "stub_mode": ...}` envelope with `isError: false`, so a client keying on `isError` read a failed call as a success. The response middleware now sets the flag for every envelope, for every client revision and response mode. Clients whose MCP library raises on `isError` (fastmcp's `Client.call_tool` does by default) will now see an exception where they used to get a result, and need `raise_on_error=False` to read the envelope. (#271)
+- **A per-client scope denial is now the standard error envelope**, `{"error": "Tool '<name>' is not available to this client.", "stub_mode": ...}`, instead of a plain-text error. The message is unchanged and still names nothing, and `denied_by: "scope"` is still recorded in the audit log only. (#271)
+- **Compact mode no longer summarises an error.** With `MCP_UNIFI_COMPACT_RESPONSES=true`, an error's text block is the full envelope. (#271)
+- Audit `schema` is now `"2"` (about 280 bytes more per record). Existing logs are never rewritten: the first record after an upgrade starts a new chain segment marked `chain_start: "after_unchained"`, and older records verify as "unchained". Replay reads both. (#272)
+- `mcp-unifi-replay --real` marks its records as replays before they are hashed, instead of rewriting `client_id` on the way to the sink. (#272)
+
+## [0.31.0] - 2026-11-28
+
+> **UniFi Network 11.** Network 11.0.97 moved every site to the Zone-Based
+> Firewall, and record ids are now UUIDs with the old ObjectId kept as
+> `legacy_id`. This release makes the server safe on that firmware: backups
+> carry the firewall again, the legacy rule tools refuse instead of writing
+> where nothing reads them, and network references accept either id.
+>
+> **Behaviour changes to check before upgrading:** the legacy
+> `create_firewall_rule`, `update_firewall_rule` and `delete_firewall_rule`
+> tools now refuse on Zone-Based Firewall sites, which is every site on
+> Network 11 (use the `*_firewall_policy` tools); `restore_config` now
+> defaults to `dry_run=True` (pass `dry_run=False` for the preview plus
+> confirm token); the real `create_static_dhcp_lease` and
+> `update_static_dhcp_lease` calls return a summary with new keys alongside
+> the record's own fields; and those tools' dry runs, plus
+> `provision_homelab_service`'s, now read the controller. Details under
+> Changed and Fixed.
+
+### Added
+
+- `diagnose_site`: one read-only call that diagnoses a whole site. It reads
+  devices, site health, clients, alarms and IPS detections, runs ten fixed
+  rules with stable ids (`device.offline`, `device.not_connected`,
+  `device.high_cpu`, `device.high_memory`, `device.upgradable`, `wan.down`,
+  `health.subsystem_not_ok`, `wifi.weak_signal_clients`, `alarms.active`,
+  `threats.detected`), and returns a verdict (`healthy`, `degraded`,
+  `critical`, `unknown`), findings that keep observed controller values apart
+  from the rule's conclusion, the rules it could not evaluate and why, and the
+  next tool to call, addressed to the diagnosed controller. No model, no new
+  endpoint, deterministic output. A failed read, a failed IPS route or a
+  malformed row never reads as healthy. See ADR 0010.
+
+### Changed
+
+- `restore_config` now defaults to `dry_run=True`: a call with defaults
+  returns the plan, writes nothing and mints no token. Pass `dry_run=False`
+  for the preview plus confirm token, then `confirm_destructive_action` to
+  apply.
+- `create_static_dhcp_lease`, `update_static_dhcp_lease` and
+  `provision_homelab_service` accept a network's `_id` or `legacy_id`, refuse
+  an unknown or ambiguous reference before writing (dry run included), and
+  send the network's `_id`. An existing binding to the same network is left
+  untouched.
+- `update_static_dhcp_lease` and `create_static_dhcp_lease` real calls now
+  return the dry run's summary shape plus what was applied, instead of only
+  the controller's write response (which can be `{}`). New keys: `dry_run`
+  (`false`), `controller`, `updated` (`{mac, user_id, patch}`) or `created`
+  (`{dhcp_lease: payload}`), `sent_fields`, `record` (the user record re-read
+  after the write, `null` if it could not be read), `summary`,
+  `read_back_error` (only when the read-back failed; the write is not
+  reported as failed), and on update with a `network_id`, `network_binding`
+  (`{requested, _id, name, network_id_sent, reason}`, also in the dry run).
+  Additive: the record's own fields stay at the top level. Reported by
+  MarkusNiGit in #219.
+- The `create_static_dhcp_lease`, `update_static_dhcp_lease` and
+  `provision_homelab_service` dry runs now read the controller: the network
+  list (to resolve `network_id`), and for update and provision a MAC lookup.
+  A dry run fails if the controller is unreachable.
+- `restore_config` writes a lease's `network_id` as the target network's UUID
+  `_id`, including a lease the backup holds by `legacy_id` restored onto the
+  same controller. What a Network 11 controller stores for that write is not
+  verified live.
+- Stub mode returns Network 11 record shapes: UUID `_id`s, `legacy_id` on
+  networks and WLANs, a static lease's `network_id` as the network's
+  `legacy_id`.
+- Tool descriptions and docs state that Network 11.0.97 and later run the
+  Zone-Based Firewall on every site and that the legacy firewall rule tools
+  apply only to older consoles. The `list_events` and `list_alarms`
+  descriptions no longer say the log fails on Network 10.5 and 10.6. New
+  "UniFi Network 11" section in the README and on the docs site.
+
+### Fixed
+
+- `backup_config` carries Zone-Based Firewall policies again (operator-created
+  only) and the zones they use, with zones, networks and firewall groups stored
+  by name. Since Network 11 every site is zone-based, so backups previously held
+  no firewall at all. `restore_config` recreates or updates those policies
+  through the Integration API, matching on name plus source and destination
+  zone and mapping ids by name on the target. An update puts every field back
+  to the backup's value, and a policy edited after the preview is refused at
+  confirm (counted and named). Zone-wide policies are backed up but not
+  restored, because restore cannot prove a zone holds the same networks on the
+  target. A policy naming a network that is not in its zone on the target is
+  held back. Restore warns where evaluation order may differ and never
+  reorders. It never writes a controller-managed policy or a zone, never
+  deletes a policy, and blocks with a reason any policy that references
+  something the site lacks or that cannot be written exactly, whose copy on the
+  site runs on a schedule, whose network, zone or group name is shared on the
+  backed-up site, and any name plus zone pair the backup holds twice. Backups
+  without the new sections restore as before.
+- `create_firewall_rule`, `update_firewall_rule` and `delete_firewall_rule`
+  refuse on Zone-Based Firewall sites (every site on UniFi Network 11) with an
+  error pointing at `create_firewall_policy` / `update_firewall_policy` /
+  `delete_firewall_policy`, instead of writing into the legacy rule store. The
+  delete refuses again at confirm time if the site migrated after the preview,
+  and `restore_config` re-checks at confirm before applying legacy firewall
+  rule changes. Legacy, unsupported and `UNIFI_WRITE_API=private` sites are
+  unchanged.
+- Integration API (v1) writes wait 60 s instead of 15 s, outlasting the
+  up-to-40 s request stall fixed in UniFi Network 11.1.58. A v1 write that
+  still times out reports that its outcome is unknown and to check with the
+  matching list or get tool before retrying; it is never replayed on the
+  private API.
+- Static leases that store their network by `legacy_id` (UniFi Network 11)
+  resolve to their network everywhere: `restore_config` restores them instead
+  of blocking them and remaps them to the target network's `_id`;
+  `provision_homelab_service` rollback no longer treats the legacy and UUID
+  forms of the same network as a change; honeypot lookups find the network in
+  either form. Reported by MarkusNiGit in #219.
+- `restore_config` no longer sends a backed-up record's `legacy_id` or
+  `external_id` when it creates a network or WLAN; both are
+  controller-assigned.
+
+## [0.30.0] - 2026-11-24
+
+> **Breaking: `list_events` and `list_alarms` return an object, not a bare
+> list.** Both tools now answer with an envelope (`source`, `window`,
+> `window_fully_read`, `total`, `returned`, `more_available`, and `events` or
+> `alarms`). A caller that indexed the result as a list must read the
+> `events` or `alarms` key instead. Both now read the v2 system log, take an
+> `hours` look-back, and report any upstream failure as an error naming the
+> path and HTTP status, never as an empty list. Details under Changed.
+
+### Added
+
+- **`list_threat_detections`: what Threat Management (IDS/IPS) detected or
+  blocked.** Read-only. Takes `hours` (default 24, max 720), an optional
+  `client` IP or MAC that keeps only detections with that address at either
+  end, and `limit`. It reads two v2 routes and merges them:
+  `POST .../traffic-flows` filtered to `INTRUSION_PREVENTION` (ports,
+  protocol, signature, `blocked` / `allowed`) and
+  `POST .../system-log/threat-alert` (the console's alerts and honeypot hits,
+  no ports). A flow and an alert for the same detection are reported once.
+  Each detection carries `time`, `action`, `src_ip`, `src_port`, `dst_ip`,
+  `dst_port`, `protocol`, `signature`, `category`, `severity`,
+  `client_name` and which route it came from. Both routes failing is an
+  error naming each path and HTTP status; one failing, or one cut at the
+  2000-row scan cap, returns what was read under a leading `warning` and
+  `complete: false`, and the warning says when a `client` filter ran over
+  that partial set. A honeypot hit takes the touching device (`CLIENT`) as
+  its source, so a client-IP filter finds it only when `CLIENT` carries an
+  IP; when it names the device by MAC alone, filter on the MAC. A honeypot
+  flow and its alert are listed once, labelled `honeypot`. Following kcorr's
+  rule, a honeypot alert is treated as a duplicate of any honeypot flow from
+  the same source (IP or MAC) within 120 s without comparing the decoy, so an
+  alert-only hit on a second decoy in that window can be folded into the
+  first. The legacy
+  `/stat/ips/event` route answered 404 on the maintainer's console and is
+  not tried.
+
+### Changed
+
+- **BREAKING (`list_events` and `list_alarms` result shape).** Both tools
+  now return an object instead of a bare list; callers that indexed the list
+  must read `events` or `alarms` from it. Details in the next entry.
+- **`list_events` and `list_alarms` read the v2 system log, and answer in an
+  envelope.** On the UCG-Fiber this server is tested against (Network
+  10.5.67), `/stat/event` answers 404 and `/list/alarm` answers 400, so both
+  tools had nothing to read. Art-of-WiFi dates the same removals to Network
+  11.x, unpoller to 10.x. `list_events` now reads
+  `POST .../v2/api/site/<site>/system-log/all` and `list_alarms` reads
+  `.../system-log/critical`, the replacements the Art-of-WiFi client
+  documents. Both take a new `hours` look-back (default 24). The legacy route is tried only when the v2 route answers 404 or 405, so a 401
+  or 500 on the v2 route is reported as itself rather than hidden behind an
+  older 404. The result is now an object, not a bare list: `source` (the
+  route that answered), `window`, `window_fully_read`, `total`, `returned`,
+  `more_available`, and `events` or `alarms`. No source states the order the
+  controller returns rows in, so the tools read the whole window (up to 2000
+  rows), sort newest first, and only then apply `limit`. A window not read to
+  the end (the cap, a `total_element_count` above the rows read, a full page
+  with no paging metadata, or an empty page that still claims more) says so
+  with `window_fully_read: false` and a `note`. The legacy fallback sorts
+  too; its envelope says `more_available: true` when rows were dropped and
+  notes that the controller applied its own `_limit` / `_sort`.
+  `list_alarms(archived=True)` still reads only the legacy route, because the
+  v2 log has no archived state, and on 10.5.67 that is an error that says so.
+  Stub mode answers in the same shape.
+
+### Fixed
+
+- **A log route that fails is an error naming the path and status, never an
+  empty list.** Every failure of the three log tools (HTTP error, transport
+  error, or a 200 whose body is not a system-log page) is returned as
+  `{"error": ...}` with the full `/proxy/network/...` path, the HTTP status
+  and the controller's error code, so one call says which route is wrong.
+  An empty list now only ever means the controller answered and had nothing
+  in the window. `UniFiError` carries the HTTP `status` and error `detail`
+  so the fallback decision reads the status instead of parsing the message.
+  A 200 whose body is not JSON is reported as an HTTP 200 answer, not as a
+  transport failure. `tests/network/test_system_log.py` pins this with 404,
+  400, 401, 403, 500, 503, transport, non-JSON and bad-body cases.
+- **`pyproject.toml` asks for the PyYAML the image actually ships.** The
+  package pinned `pyyaml==6.0.3`, but PyYAML was never listed in
+  `requirements.in`, so the lock carried it only as a transitive dependency
+  and the #255 recompile moved it to 6.0.4. The image installs from
+  `requirements.lock` and shipped 6.0.4 while the package metadata asked for
+  6.0.3, and `pip` reported the conflict on every install from the lock. Both
+  now say 6.0.4, and `requirements.in` pins PyYAML like every other direct
+  dependency. `tests/test_dependency_pins.py` fails when any exact pin in
+  `pyproject.toml` is missing from, or differs from, `requirements.in` /
+  `requirements-dev.in` or its lock.
+
+## [0.29.0] - 2026-11-13
+
+### Added
+
+- **A configured gateway that stub mode is ignoring is now announced, at
+  startup and in every answer.** `STUB_MODE` defaults to true, and the
+  controller config is built from `UNIFI_HOST` plus a key (or
+  `MCP_UNIFI_CONTROLLERS_FILE`) in either mode. So someone who configured
+  their gateway and never set `STUB_MODE=false` got the simulator's made-up
+  devices, which look real, with nothing saying so. In that state the server
+  now logs one `SIMULATED DATA` warning at boot naming the setting that
+  supplied the gateway (never a value) and whether `STUB_MODE` was unset or
+  set to true, and appends one plain-text line to every tool result:
+  "NOTE: this answer is simulated sample data, not your network...". The line
+  is a separate text block after the tool's own JSON, so `content[0]` and
+  `structuredContent` are byte for byte what they were, and a bare-list
+  result keeps its shape. Plain stub mode with no gateway configured, and
+  real mode, are unchanged. The `STUB_MODE` default itself is unchanged:
+  flipping it is a breaking change left to a later decision.
+  `tests/test_stub_mode_notice.py` covers the env and controllers-file
+  routes, the Desktop form's explicit `STUB_MODE=true`, error results, and
+  the three states that must stay silent.
+- **The Claude Desktop bundle's form has a Read-only setting, on by
+  default.** It maps to `MCP_UNIFI_READONLY`. The Stub Mode field is now
+  titled "Stub Mode (sample data)" and says plainly that every answer is
+  made-up while it is on, and to turn it off to see your own network. The
+  form's default for Stub Mode is unchanged.
+- **The README opens with "Install in Claude"**: a copy-paste
+  `claude_desktop_config.json` that runs this release through `uvx` with
+  `STUB_MODE=false` and `MCP_UNIFI_READONLY=true`, the config file location
+  on macOS and Windows, where the API key comes from, the matching
+  `claude mcp add`, and what has been tested where. The Claude Desktop,
+  Claude Code and uvx docs pages lead with the same read-only form. A docs
+  test pins the section's shape, and another fails any pinned
+  `mcp-unifi@vX.Y.Z` install URL that does not match `pyproject.toml`, so the
+  release PR bumps it with the other version surfaces.
+
+### Changed
+
+- **Desktop bundle users who make changes through Claude must untick
+  Read-only after upgrading.** The new Read-only field defaults to on, so a
+  bundle install that wrote to the network before this release becomes
+  read-only on upgrade: mutating tools are hidden and refused until the
+  field is unticked in Settings → Extensions.
+- **The `.dxt` bundle's manifest requires Python 3.13 exactly**
+  (`>=3.13,<3.14`, was `>=3.13,<4.0`). Its compiled packages are built for
+  CPython 3.13 and do not load on 3.14. A packaging test ties the range to
+  the Python `release.yml` builds the bundle with.
+- **The `.dxt` bundle's manifest declares Linux as its only platform.** The
+  release workflow builds the bundle on Linux x86_64 with
+  `pip install --target`, so the compiled packages inside it are Linux
+  builds. Started on macOS (Apple silicon, Python 3.13), the 0.28.0 bundle
+  fails at its first import (`ImportError: cannot import name 'ArgsKwargs'
+  from 'pydantic_core._pydantic_core'`); Windows needs Windows builds of the
+  same packages. The manifest named darwin and win32 regardless. The README
+  and the `.dxt` docs page now say the bundle is built for Linux x86_64 only
+  and point macOS and Windows users at the `uvx` config. A packaging test
+  fails if `compatibility.platforms` names a platform `release.yml` does not
+  build the bundle on. Claude Desktop for Linux is a beta (Ubuntu and
+  Debian, x86_64 and arm64); the bundle has x86_64 builds only and has not
+  been tried there. Follow-ups: one bundle per platform, and the manifest
+  launching `python`, a command the macOS test machine did not have at all
+  (only `python3`).
+- The docs said stub mode returns two devices. It returns three.
+
+### Fixed
+
+- **The release version check no longer fails on a long changelog section.**
+  `scripts/check_version_surfaces.sh` tested the section with
+  `printf "$notes" | grep -q` under `pipefail`. `grep -q` exits at the first
+  match; with a long section `printf` was still writing, took a broken pipe,
+  and the check reported "no non-empty section" on a correct tree. It stopped
+  the first 0.28.0 tag run (a re-run of the same commit passed, since it is a
+  race). The test is now a single `awk` call with no pipe.
+  `tests/test_version_surfaces.py` is the script's first test: it covers the
+  long section, a missing, empty or whitespace-only section, a disagreeing
+  surface, and the default version.
+
+## [0.28.0] - 2026-11-11
+
+### Added
+
+- **Every environment variable the server reads is on the configuration page,
+  and a test keeps it that way.** `UNIFI_OS_USERNAME`, `UNIFI_OS_PASSWORD`,
+  `MCP_UNIFI_OTEL_ENABLED` and `MCP_UNIFI_OTEL_SERVICE_NAME` were missing from
+  `reference/configuration.md`, and `.env.example` lacked the audit variables,
+  `MCP_UNIFI_MODULES_ENABLED`, `MCP_UNIFI_CONTROLLERS_FILE`,
+  `MCP_UNIFI_DEFAULT_CONTROLLER`, `UNIFI_PROTECT_API`, `UNIFI_WRITE_API`,
+  `UNIFI_ACCESS_API_KEY_FILE` and `UNIFI_OS_PASSWORD_FILE`. All are listed now.
+  The docs also say what was never written down: `MCP_UNIFI_MODULES_ENABLED`,
+  the `MCP_UNIFI_AUDIT_*` variables and `MCP_UNIFI_OTEL_*` are read from the
+  process environment only, so putting them in a `.env` file does nothing.
+  `UNIFI_ACCESS_USERNAME` and `UNIFI_ACCESS_PASSWORD`, which the Access setup
+  guide named, are read by nothing and are no longer mentioned as settings.
+- **`update_clients` sets or clears the display name and note of one or
+  more clients, and touches nothing else (#219).** Takes 1 to 100
+  `{mac, name, note}` items. A field left out, or sent as `null`, is kept;
+  an empty string clears it. `null` deliberately does not clear: clients
+  that fill in every optional property send `"note": null` on a plain
+  rename, and that must never wipe a note nobody mentioned. Each client
+  whose values differ gets one partial `PUT /rest/user/{_id}` carrying only
+  the changed fields, plus the controller's `noted` flag when it has to flip
+  (it is true exactly when the record has a name or a note, which is what a
+  UI rename was observed to do on Network 11.0.99). No `use_fixedip`,
+  `fixed_ip` or `network_id` is ever sent, so a rename cannot create a
+  reservation. The user records are read once for the whole batch. The same
+  MAC twice is refused before anything is written, a malformed MAC, a
+  control character, an unknown key or an item that sets nothing is refused
+  by the schema, and one client failing does not stop the rest: every MAC
+  gets its own `status` (`updated`, `unchanged`, `not_found`, `failed`).
+  When nothing was updated and nothing already matched, the response is an
+  error envelope that still carries the per-MAC results. `dry_run=True`
+  returns the `{old, new}` value of each field per client, with `noted`
+  marked as dependent, and flags MACs the controller has no record of. The
+  call writes one audit event that records the items as applied and
+  replays; one event per changed client is a follow-up. Not live-verified:
+  that the controller merges a body carrying only `name`, `note` and
+  `noted`, and that an empty string clears through this endpoint.
+
+### Changed
+
+- **Tool results carry the full data in the text block again.** Since 0.19.0 a
+  client that negotiated MCP `2025-06-18` or later got a one-line summary as
+  the text block and the data only in `structuredContent`. A host is free to
+  show the model only the text block, and Claude Desktop does, so there every
+  read tool answered "returned 10 record(s). Full result is in
+  structuredContent." and the model had nothing to work with. The negotiated
+  revision says what the client library can parse, not what the host passes
+  on, so the server cannot detect this. The default is now the shape the MCP
+  specification asks for: the full JSON as text, plus the same payload parsed
+  as `structuredContent`. Thanks to @Caleb79 for the report (#226).
+
+  The summary form is still available as `MCP_UNIFI_COMPACT_RESPONSES=true`,
+  for a host known to feed `structuredContent` to the model. **If you relied
+  on the smaller text block, set it when you upgrade**; otherwise responses
+  cost more tokens than they did on 0.27.0. Helm: `compactResponses: true`.
+- **The full-text escape hatch has a documented name.**
+  `FORCE_FULL_TEXT_RESPONSES` was the only way out of the behaviour above and
+  appeared in no `.env.example`, README or reference page, with no
+  `MCP_UNIFI_` prefix. It is now `MCP_UNIFI_FORCE_FULL_TEXT_RESPONSES`; the old
+  name keeps working. Both response settings are in the configuration
+  reference and in the startup log line.
+- **The Protect and Access stubs behave more like a console.** They validate
+  every id with `path_segment` as the real clients do, answer an unknown
+  camera, event or id with "not found" instead of success (`get_snapshot`,
+  `get_event_thumbnail` and `list_recordings` used to return data for any
+  id), return copies rather than live records so a caller cannot edit stub
+  state through a result, and honour `fail_next` on every method. The Network
+  stub honours `fail_next` on its mutating methods, and the zone policy stub
+  no longer gives a new policy the `index` of one still present after an
+  earlier policy was deleted. Test-only; no change against a real console.
+- **The audit log now reaches the container log in both shipped deployments. Operators will notice: audit lines now appear in `docker compose logs` and `kubectl logs`.** Both `docker-compose.yml` and the Helm chart run a read-only root filesystem with only `/tmp` writable, while the server's default audit sink is a file at `./audit.jsonl` under `/app`. Every write failed, the sink swallows failures by design, and an installed container recorded nothing. Both compose files now set `MCP_UNIFI_AUDIT_SINK=stdout`, and the chart has `audit.sink` (default `stdout`) and `audit.path` (used only with `sink: file`). An existing `.env` or `extraEnv` that sets the sink itself still wins in compose. Docs no longer say `/tmp` holds the audit log. A deployment that wants a file keeps it by setting the sink to `file` and mounting a writable volume.
+- **The chart's default memory limit is 256Mi, up from 128Mi. Operators will notice this on upgrade.** The server measures about 89 MiB at idle with every module loaded and no traffic, which left the old limit almost no headroom for real requests. The request is unchanged at 64Mi, so scheduling is unchanged; only the ceiling moves. Set `resources.limits.memory` to go back.
+- **Changing the chart-managed Secret now restarts the pod.** The Deployment had no checksum annotation, so `helm upgrade` with a new `unifi.apiKey` or `auth.tokens` updated the Secret and left the running pod on the old values. The pod now carries `checksum/secret` whenever the chart renders its own Secret. A Secret you supply with `existingSecret` is still not tracked. The default `podAnnotations` (a `prometheus.io/scrape: "false"` pair that pointed at a `/metrics` endpoint the server does not have) is now empty.
+- **`unifi.verifySSL` is unset by default instead of `false`.** The chart always sent `UNIFI_VERIFY_SSL=false`, which the server reads as an explicit choice, so a pinned certificate (`UNIFI_PINNED_CERT`) or a file-backed key (`UNIFI_API_KEY_FILE`) set through the new `extraEnv` failed startup or lost its verify-by-default. An existing install with an inline key behaves exactly as before, because the server's own default for that shape is also `false`. A values file that sets `verifySSL` explicitly renders the same as before.
+- **`update_static_dhcp_lease` no longer requires `network_id` (#219).** It
+  is sent only when given; left out, the record keeps the network it already
+  has, which is how the long-standing Art-of-WiFi client's
+  `edit_client_fixedip` treats it. The parameter keeps its position, so
+  existing callers are unaffected. The tool still always reserves an IP; its
+  description now points at `update_clients` for a rename with no
+  reservation. Not live-verified with `network_id` omitted.
+
+### Fixed
+
+- **A network or WLAN create accepted by the Integration API is never
+  replayed on the private API.** When the v1 POST answered 2xx but the body
+  carried no `id`, `IntegrationWrites.create_network` and `create_wlan` fell
+  through to the private-API create, so one tool call made two objects: a
+  VLAN or SSID the console now holds twice, with only the private copy known
+  to the composite's rollback. The fallback is for a 4xx, where the console
+  changed nothing. A 2xx with no id now raises instead, the same way
+  `create_firewall_policy` already did, and the three share one check.
+- **`provision_camera` changes only the settings you pass.** Its defaults
+  (`recording_mode="motion"`, `sensitivity=50`, `retention_days=7`,
+  `privacy_enabled=False`) were applied on every call, so
+  `provision_camera(camera_id=..., sensitivity=60)` also reset a camera's
+  recording mode to motion, its retention to 7 days and released an engaged
+  privacy mask. All four parameters now default to "leave alone", and only the
+  steps for the settings passed are sent. **Behaviour change:** a call with no
+  setting at all is now an error ("needs at least one of ..."), where before it
+  silently applied the four defaults. `dry_run=True` now reads the camera and
+  returns a `changes` list with the `before` and `after` value of each setting
+  it would change, instead of only the requested patch.
+- **`provision_camera` treats a step that returns no camera record as a failed
+  step.** `update_camera` returns `None` when the camera was not found or the
+  controller replied with an empty body, and the composite recorded that as
+  success and, worse, skipped that step when rolling back. Now a `None` stops
+  the run, the steps that applied (and the unconfirmed one, which may have
+  applied) are restored, and the error names the step in a new `failed_step`
+  key. A restore that gets no record back is reported as
+  `restore_unconfirmed` rather than `restored`. Not live-verified: if a real
+  Protect console answers a successful PATCH with an empty body, this makes
+  the composite fail on it.
+- **`list_motion_events` and `list_smart_detections` filter before they limit.**
+  The controller applied `limit` first, and the camera and detection-type
+  filters ran afterwards in this server, so asking for 10 vehicle detections
+  or 20 motion events from one camera returned nothing whenever newer events
+  from other cameras or types filled the first page. A camera or type filter
+  now asks the controller for the widest page (1000), filters, sorts newest
+  first here, and only then applies `limit`.
+- **`summarize_access_activity` counts agree and say when they are capped.**
+  `denied` was computed as `total - granted`, so any event whose `result` was
+  neither value counted as denied in the headline while the per-door and
+  per-user counts did not. `denied` now counts `result == "denied"`, and a new
+  `other` count holds the rest, so `granted + denied + other == total`. The
+  500-event cap used to truncate silently: the result now carries
+  `truncated` (and a `note`) when the window held more, and the cap keeps the
+  newest 500 whichever order the controller returned them in.
+- **`audit_expiring_credentials` no longer skips credentials it cannot place.**
+  A credential whose `expires_at` was already in the past, or was a float, a
+  string or epoch seconds, was dropped without a word, which reads as "not
+  expiring". The result now has `already_expired` (with `days_since_expiry`),
+  `unparseable_expiry` (id, type, label, user and the raw value) and
+  `no_expiry_count` beside the existing `credentials` list. Floats in
+  milliseconds are accepted. A number below 100000000000 (before 1973 as
+  milliseconds, so seconds or a 0 placeholder) is reported as unparseable
+  rather than as expired in 1970.
+- **`get_snapshot` and `get_event_thumbnail` check what they are about to
+  return.** The body went straight into base64 with no size limit and no check
+  that it was an image, so a login page or JSON error body came back as a
+  "jpeg" and a very large image went into the model's context whole. A body
+  over 4 MiB, or one that does not start with the JPEG signature, is now an
+  error. **Behaviour change** for a camera whose snapshot is over 4 MiB.
+- **`limit` and `hours_back` are bounded on the Protect and Access tools.**
+  A negative `limit` sliced the list from the end (`limit=-1` dropped the
+  newest event), `0` returned nothing, and `hours_back` accepted any value.
+  Both now follow the Network tools: `limit` must be 1 to 1000 and
+  `hours_back` 1 to 720, otherwise an error. **Behaviour change:**
+  `hours_back=0` is now an error instead of an empty window.
+- **A controller answer that is not JSON is now a normal tool error.** A 2xx response whose body was an HTML login page, a proxy's own page or a truncated reply escaped all five clients (Network legacy and v2, Integration, Protect, Access) as a raw `JSONDecodeError`, which no tool handler catches. It now raises `UniFiError` naming the call, the status, the content type and the size, for example `UniFi GET /api/s/default/stat/sitedpi returned 200 with a body that is not JSON (text/html, 312 bytes)`. None of the body is copied into the message, because a login page or proxy error can echo request headers.
+- **Access list tools no longer report "none" on a hub that wraps its answers.** `AccessClient` read an enveloped `{"code": "SUCCESS", "data": [...]}` body as an empty list, so `list_doors`, `list_credentials`, `list_visitors` and the rest returned nothing. Enveloped lists and records are now unwrapped; bare bodies behave as before, and a record that has its own `data` field is left alone. The Access base path and auth scheme are unchanged and still not verified against a real hub.
+- **`list_top_talkers` returns clients on a real console.** It read `/stat/sitedpi`, a site-wide per-application report with no client in it, which this project's own live probe (UCG-Fiber, Network 10.4.57) found empty, so the tool answered `[]` on real hardware while the stub returned a tidy ranked list. It now ranks the connected-client list (`/stat/sta`, the source of `list_clients`) by bytes sent plus received, reading the `wired-*` counters for wired clients, and returns `mac`, `hostname`, `ip`, `tx_bytes`, `rx_bytes` and `total_bytes` from the real client and the stub alike. **Behaviour change:** the numbers are bytes since each client connected, not a daily or monthly total, and a client that has left is not listed. The fields come from the recorded probe; the ranking itself is not live-verified.
+- **`get_speedtest_results` orders and limits in our code.** The real client returned the controller's rows as they arrived. Both the real client and the stub now sort newest first and apply `limit`. The stub's `trigger_speedtest` now returns only `{"started": true}`, like the real acknowledgement, and the measurement is read with `get_speedtest_results`.
+- **`get_console_health` no longer calls a failed probe an outage.** When the Network status endpoint reported no readiness fields and the confirming live API call timed out or got a 401, 403, 404 or 429, the tool reported `network_app_down`. It now reports `unknown` as inconclusive, with the probe's error in `summary`. A confirming probe that answered 5xx, and a status envelope that declares the app down itself, still report down.
+- **The console tools resolve the `default` controller alias.** `get_console_health`, `get_console_info` and `get_console_firmware` matched the controller name literally, so a deployment whose only controller is named something other than `default` failed these tools while every other tool worked. They now resolve the name the way the rest of the server does.
+- **`list_events` and `list_alarms` say plainly that they do not work on Network 10.5 and 10.6.** The descriptions now lead with that, tell the model not to read the error as "no events" or "no alarms", and note that stub mode returns sample data either way. The unsupported-route error is now one sentence.
+- **The Helm chart can configure everything its comments and docs said it could.** `values.yaml` and the install page promised multi-controller setups through "volume hooks" in `templates/` that did not exist: the Deployment had a fixed environment list and one volume, so no controllers file could be mounted, Access could not be configured, and none of `UNIFI_PROTECT_API`, `UNIFI_WRITE_API`, the `*_FILE` secret variables, `UNIFI_PINNED_CERT` or `LOG_*` could be set. The chart now has `extraEnv`, `extraEnvFrom`, `extraVolumes` and `extraVolumeMounts` (all empty by default, rendered only when set), and the install page shows a worked multi-controller example and an Access example that use them. The install page also no longer says an unconfigured chart falls back to stub mode: the chart sets `STUB_MODE=false`, the server refuses to start in real mode without controller config, and `unifi.stubMode=true` is how to ask for mock data.
+- **Changing `service.port` no longer crash-loops the pod.** The probes were hardcoded to port 3714 while the container port and `MCP_PORT` followed `service.port`. They now target the named container port.
+- **`existingSecret` no longer demands `UNIFI_API_KEY` when the key cannot be used.** With `existingSecret` set the chart required that key even in stub mode, or when `unifi.host` is empty and a controllers file carries the keys, so the pod stayed in `CreateContainerConfigError`. The reference is now optional in those two cases and still required for a real single-controller install.
+- **The `networkPolicy` values say what an empty policy does.** `networkPolicy.enabled=true` with empty rule lists renders deny-all ingress and egress, including DNS, so the pod can neither be reached nor resolve the gateway. `values.yaml` and the install page now say so and carry an example that allows the ingress controller in and DNS plus the gateway out. The template is unchanged.
+- **The MCP Registry entry describes an image that starts.** `server.json` said `STUB_MODE` defaults to true "so the image is functional out of the box", but the image serves streamable HTTP and exits at startup with "HTTP transport requires MCP_UNIFI_AUTH_TOKENS" unless a token is set, and the entry declared no auth variable. It now declares `MCP_UNIFI_AUTH_TOKENS` as a required secret, corrects the sentence, and adds `MCP_UNIFI_READONLY`, `UNIFI_API_KEY_FILE` and `UNIFI_PINNED_CERT`. The entry uses only fields it already used.
+- **The default compose file stays parseable when you follow its certificate-pinning hint.** The hint was a commented second `environment:` key beside the real one, so uncommenting it as instructed made the file fail to parse. The hint is now a commented entry inside the existing block. The docs also say what actually works: `docker-compose.yml` already pulls the published image (the install page told readers to change `build: .` to an image line that already existed), `docker compose up --build` needs `-f docker-compose.example.yml` because only that file has a `build:` key, and `cp .env.example .env` comes first because `env_file: .env` is mandatory.
+- **The Smithery stdio command keeps stdin open.** `smithery.yaml` ran `docker run --rm ... -e MCP_TRANSPORT=stdio` without `-i`, so the container's stdin was closed and a stdio server exited at once. The command now passes `-i`, and the module description no longer says "read-only in v0.10". Not verified against Smithery.
+- **`mcp-unifi-replay` runs in a plain shell, inside a scoped deployment, and
+  keeps rehearsals out of the audit log.** It built its server from the live
+  environment, which had three effects. With no auth variables set it died
+  with a raw `ValueError` traceback, because the default HTTP transport
+  refuses to build without a token. With scoped tokens configured, every
+  replayed call was refused, because an in-process call carries no identity
+  for the scope check. And every replayed call, stub or real, was written to
+  the environment's real audit sink, where a stub rehearsal looked exactly
+  like a real event. Replay now builds an in-process server that needs no
+  token and applies no client scoping, while still honouring
+  `MCP_UNIFI_READONLY`. **A stub replay writes nothing to the configured audit
+  sink.** A real replay (`--real` with `--i-mean-it`) is a real mutation and
+  is audited in the configured sink with `client_id` set to
+  `mcp-unifi-replay`; it refuses to run when the log being replayed is the
+  file that sink appends to. A missing controller configuration in real mode
+  is reported as a configuration error instead of a traceback. The CLI's
+  flags are unchanged.
+- **A mistyped audit sink fails at startup instead of on every call.** The
+  sink was built on the first tool call, so `MCP_UNIFI_AUDIT_SINK=files`
+  booted, reported healthy, and then failed every call. It now stops the
+  server at startup with the same message. **The stdout sink with
+  `MCP_TRANSPORT=stdio` also refuses to start**, since it would write audit
+  lines into the JSON-RPC stream.
+- **An audit log that cannot be written is reported, not silent.** A file
+  sink whose path cannot be written (the default `./audit.jsonl` on a
+  read-only root filesystem, which is what the shipped compose file and Helm
+  chart use) dropped every record while every tool call succeeded. Startup
+  now probes the path and logs one ERROR naming it and the fix
+  (`MCP_UNIFI_AUDIT_SINK=stdout`, or a writable `MCP_UNIFI_AUDIT_PATH`), and
+  `/health` carries `"audit": {"sink": "file", "writable": false}`. The server
+  still starts and `/health` still answers 200, so deployments that boot today
+  keep booting. **If you run the shipped compose file or chart unchanged, you
+  will see this error until you pick a sink.**
+- **Undocumented bare setting names now warn at startup.** `READONLY`,
+  `DEFAULT_CONTROLLER`, `CONTROLLERS_FILE`, `AUTH_TOKENS`, `AUTH_TOKEN_FILE`,
+  `CLIENT_ID`, `AUTH_REQUIRED` and `COMPACT_RESPONSES` were read as the
+  matching `MCP_UNIFI_` settings, because environment matching is
+  case-insensitive, though no document names them. A stray `CLIENT_ID` from
+  unrelated tooling could abort boot, and a stray `AUTH_REQUIRED=false` turned
+  authentication off. They are still read in this release, so nothing that
+  works stops working, but each one supplied only by its bare name (in the
+  environment or `.env`) now logs a warning naming the `MCP_UNIFI_` variable
+  to use, without its value. **The bare names will stop being read in a later
+  release.** `FORCE_FULL_TEXT_RESPONSES` is documented and gets no warning.
+- **The missing-token startup error tells a local user about stdio.** A
+  `uvx` or `pipx` install started without `MCP_TRANSPORT` lands on the HTTP
+  transport and stops with "HTTP transport requires MCP_UNIFI_AUTH_TOKENS".
+  The message now adds that a local stdio client (uvx, pipx, Claude Desktop)
+  needs `MCP_TRANSPORT=stdio` and no token. The default transport is
+  unchanged.
+- **`mcp-unifi-pin-cert` says when it trusted a certificate on first use.**
+  Its docstring said the operator could compare the fingerprint before the
+  file was written, but without `--expect-fingerprint` it wrote immediately.
+  It still does (the documented usage is unchanged), and now prints a warning
+  on stderr saying the certificate was trusted on first use and how to check
+  it; `--help` says to pass `--expect-fingerprint` to check before writing.
+- **A traced call names the controller it actually used.** A tool that
+  resolves its controller late (`confirm_destructive_action`) recorded the
+  right one in the audit log while its span kept the one from the arguments.
+  The span now carries the same controller as the audit record.
+- **Confirming a honeypot delete removes only that honeypot.** `delete_honeypot`
+  built the new `honeypot` list when the preview was made, and the confirm
+  step wrote that snapshot back. A honeypot created while the token was
+  outstanding was deleted with it, and if the snapshot was empty the feature
+  was switched off. The confirm step now re-reads the `ips` setting and
+  removes only the previewed entry; if that entry is already gone it reports
+  "not found" and writes nothing.
+- **Device and client tools find a MAC in any case or separator.** Only the
+  stats tools lower-cased the MAC, and none handled separators, so
+  `F4:E2:C6:00:00:02`, `f4-e2-c6-00-00-02` or `f4e2.c600.0002` came back
+  "device not found" from `get_device_radios`, `rename_device`, the
+  `set_radio_*` tools, `set_port_state`, `restart_device`, `locate_device`,
+  `block_client`, `unblock_client` and `reconnect_client`. Every MAC
+  comparison, stub and real, now goes through one normaliser, and the
+  `/cmd/stamgr` and `/cmd/devmgr` commands send the lower-case,
+  colon-separated form the controller stores.
+- **`set_threat_management` without `mode` no longer downgrades IPS to IDS.**
+  `mode` defaulted to `"ids"`, so changing only the signature categories on
+  an IPS site wrote `ips_mode=ids`. With no `mode`, the site's current mode is
+  kept; a site that was off comes on as `ids`, as before. The dry run now
+  also shows the current and resulting mode and categories. Behaviour
+  change: the `mode` parameter's default is now empty instead of `"ids"`.
+- **Dry runs report the "not found" the real call reports.** `restart_device`,
+  `locate_device`, `set_port_state`, `update_route`, `delete_route`,
+  `update_port_forward`, `delete_port_forward`, `update_port_profile`,
+  `delete_port_profile`, `update_dynamic_dns` and `delete_dynamic_dns`
+  previewed success for an id, MAC or port that does not exist. They now look
+  the target up first. The client tools (`block_client`, `unblock_client`,
+  `reconnect_client`) cannot know in advance, because a controller may accept
+  a block for a MAC it has never seen, so their dry run reports
+  `client_known` and a `note` instead of claiming either outcome.
+- **`restart_device` and `locate_device` report an unknown device on a real
+  controller.** The real path treated any devmgr answer as success, so both
+  tools reported success for a device that does not exist. They now
+  resolve the MAC against the device list first and send nothing when it is
+  unknown. `reconnect_client` on an unknown MAC returns the standard error
+  envelope instead of `{"reconnected": false}`. Behaviour change: callers
+  that checked `reconnected == false` now get an `error` key.
+- **`set_port_state` refuses a port the device does not have.** On a real
+  controller any `port_idx` on any device was written as a port override.
+  The port must now appear in the device's own `port_table`; a device with
+  no port table is refused. The stub already behaved this way.
+- **`create_honeypot` refuses an address the network cannot host.** Any
+  non-loopback IPv4 was accepted, including addresses outside the network
+  and its gateway, network and broadcast addresses. The address must now be
+  a host inside the network's `ip_subnet`, other than the gateway.
+- **`set_radio_channel` checks the channel and width against the band.**
+  Channel 36 on 2.4 GHz, channel 6 on 5 GHz or 320 MHz on 2.4 or 5 GHz were
+  sent to the controller. Channels must now be standard 20 MHz numbers for
+  the band (2.4 GHz 1-14; 5 GHz 36-64, 100-144, 149-165; 6 GHz 1-233 in
+  steps of 4), and widths must exist on the band. Country rules stay with the
+  controller.
+- **Network tools refuse inputs that cannot be valid before writing.**
+  `create_port_forward` checks that `fwd` is an IP address and that each port
+  is 1-65535 (ranges and comma lists still accepted). `create_route` and
+  `update_route` check the destination CIDR, the next hop address and the
+  1-255 distance. `create_dynamic_dns` requires `server` for
+  `service="custom"`. `set_guest_portal` checks each restricted subnet is a
+  CIDR (an empty string still clears the slot). `set_lan_ipv6` checks that
+  DNS servers are IPv6 addresses and that `prefix_id` is at most 65535.
+  Each refusal comes back as the usual error envelope, dry run included.
+- **A device write answered with an empty `data` list counts as applied.**
+  `rename_device` and the `set_radio_*` tools reported "device not found" when
+  the controller acknowledged a PUT with an empty body. The device record is
+  now re-read and returned.
+- **`update_vlan` normalises `ip_subnet` the way `create_vlan` does.** A
+  network-form subnet (`10.0.60.0/24`) was written verbatim; it is now
+  promoted to the gateway form UniFi stores (`10.0.60.1/24`). A `vlan` outside
+  1-4094 is refused.
+- **The composites and `restore_config` run on a console with no Integration
+  API.** `zone_firewall_state` looked up the v1 site outside its error
+  handling, so a console whose `/proxy/network/integration/v1/sites` answers
+  404 raised instead of answering, and `create_iot_network`,
+  `create_guest_network`, `provision_homelab_service` and `restore_config`
+  failed before their first write. A 404 there now means "unsupported", the
+  same answer as a missing `firewall/zones` route, and the legacy path runs.
+  A 401 or 403 on either route still stops the call, now with an error that
+  says the controller's credentials were refused.
+- **A rollback no longer clears a DHCP reservation the call did not create.**
+  `provision_homelab_service` upserts the lease, so for a MAC that already
+  held a reservation (the seeded NAS, say) step one edits that reservation.
+  A later failure then "rolled back" by clearing it, leaving the device with
+  no reservation at all. Rollback now clears only a reservation this call
+  created; for a record that existed it writes the previous `fixed_ip`,
+  `name`, `network_id` and `use_fixedip` back, and lists any key it could not
+  remove under `not_restored`. *Behaviour change:* the `rolled_back` entry for
+  an edited lease carries `restored_fields` and `restored` instead of
+  `deleted`.
+- **A firewall policy that cannot be built rolls the composite back.** On a
+  zone-based site, `PolicyBodyError` is a `ValueError`, so it escaped the
+  composites' `except UniFiError`: the tool failed with an exception, rollback
+  never ran, and the new SSID or reservation stayed live. The policy step now
+  rolls back on it like any other failure, and the inputs that cause it are
+  checked before the first write: `provision_homelab_service` refuses an `ip`
+  that is not IPv4 and any port outside 1-65535, and the isolation composites
+  refuse a `main_lan_subnet` that is not an IPv4 subnet. *Behaviour change:*
+  these inputs are now refused on legacy sites and in `dry_run` too.
+- **The isolation composites refuse to isolate from a subnet no network
+  uses.** `create_iot_network` and `create_guest_network` default
+  `main_lan_subnet` to `192.168.1.0/24` and reported "with isolation" even on
+  a site whose LAN is elsewhere (192.168.86.0/24, for example), where the drop
+  rule or BLOCK policy matches nothing. Before any write, and in `dry_run`,
+  they now check that `main_lan_subnet` overlaps at least one network on the
+  site and otherwise refuse with an error listing the site's subnets. No
+  subnet is guessed. *Behaviour change:* a call that relied on the default on
+  such a site now fails until `main_lan_subnet` is passed;
+  `create_iot_network` with `isolate=False` is not checked.
+- **A `vlan_id` that does not fit the subnet template is refused.**
+  `create_iot_network` and `create_guest_network` built the subnet by string
+  substitution, so `vlan_id=300` produced `10.0.300.1/24` and a DHCP range to
+  match, which reached the controller. The subnet and range are now parsed
+  before any write, `dry_run` included, and an invalid one is refused with an
+  error naming the subnet and where it came from.
+- **A network or WLAN update that v1 cannot express goes to the private API.**
+  A network patch carrying `purpose` or `vlan_enabled` was sent as a v1 PUT
+  that has no field for either, so `update_vlan(..., {"purpose": "corporate"})`
+  on a guest network reported success and changed nothing. Such a patch now
+  goes to the private API whole, as ADR 0008 intends. Updates to a network
+  that is not a VLAN-tagged corporate network, or to a guest or non-WPA
+  personal WLAN, also stay private: a v1 PUT replaces the record from a
+  readback that cannot carry their guest or RADIUS settings.
+- **A v1 create that cannot be read back no longer loses the new object.**
+  After a network or WLAN create through the Integration API, the private
+  record is re-read so the caller gets its `_id`. If that read failed, or did
+  not show the new record yet, the create either returned a record with no
+  `_id` or raised a plain error, although the object existed; the composites
+  then had nothing to roll back and left it on the console. The error now
+  names the object and its v1 id and says it exists, and the composites'
+  rollback finds it by `external_id` and deletes it. If it still cannot be
+  found, the `rolled_back` entry carries the v1 id with `deleted: false`.
+- **`audit_open_ports` reports a WAN accept rule that also admits new
+  connections.** Any `WAN_*` accept rule with `state_established` and
+  `state_related` set was dropped as the established/related boilerplate,
+  including one that also set `state_new` and so admitted inbound traffic
+  (an "SSH in" rule, for example). Only a rule without `state_new` is now
+  treated as boilerplate.
+- **`restore_config` remaps every reference to a recreated network or firewall
+  group, and refuses in the preview any record whose reference it cannot
+  resolve.** A restored network gets a new id, but only a WLAN's
+  `networkconf_id` and a lease's `network_id` were rewritten to it. A restored
+  firewall rule kept the source network's id in `src_networkconf_id` /
+  `dst_networkconf_id`, and a port profile kept it in `native_networkconf_id`
+  and `tagged_networkconf_ids`: a rule that matched nothing and a profile that
+  pointed at no VLAN, both reported as restored. Every `networkconf_id`,
+  `*_networkconf_id(s)`, lease `network_id` and `*firewallgroup_id(s)` field
+  is now rewritten to the id the target has after the restore. A reference to
+  a record the backup does not hold, that has no name, or whose name is shared
+  makes that record a `blocked` action in the plan, listed in the warnings and
+  the summary, and it is not written. Behaviour change: a WLAN or lease whose
+  network is missing from the backup used to be written with the old id; it is
+  now blocked. A confirm whose matched networks or groups were deleted after
+  the preview now applies nothing and says the site changed.
+- **`restore_config` no longer picks one of several records that share a
+  name.** Matching indexed each side by name and kept one record per name, so
+  a backup holding two firewall rules called "Block RFC1918" against a site
+  holding one restored neither, silently. Every record is now kept. A name
+  both the backup and the site hold, with a duplicate on either side, is a
+  `blocked` action that names the counts, and nothing under that name is
+  created or deleted. A name only one side holds is unaffected: all are
+  created, or all are deleted.
+- **A backup now says what it does not contain, and includes firewall
+  groups.** `backup_config` left out firewall groups and Zone-Based Firewall
+  policies without a word, so rules that used a group could not be restored.
+  Firewall groups are now backed up (keeping their `_id` for remapping) and
+  restored before the rules that use them. Extra groups on the site are never
+  deleted by a restore, since zone policies outside the backup can use them.
+  The envelope carries a `not_included` field naming everything else it does
+  not hold (zone policies and zones, routes, traffic rules and routes, content
+  filters, dynamic DNS, AP groups, site settings), and `restore_config`
+  repeats it as `not_restored` in its plan with a warning. Zone policy restore
+  is not covered. A backup taken before this change has no `firewall_groups`
+  section: restore leaves the site's groups alone and blocks any rule that
+  references one.
+- **`restore_config` force-disables a WLAN or network carrying a redaction
+  placeholder whatever the envelope's `secrets_stripped` flag says.** The
+  check trusted the flag, so an envelope that said `false` (trimmed or rebuilt
+  by hand) had `[REDACTED]` sent to the controller as the passphrase of an
+  enabled SSID. The values are now checked directly, and a warning names the
+  mismatch.
+- **`restore_config` never plans the delete of a record the controller marks
+  `attr_no_delete`.** A backup without the WAN network, such as one hand-built
+  for a single network, planned the WAN's delete; a real console refuses that
+  partway through, after earlier deletes have run and cannot be undone. Such a
+  record is now a `skip` with the reason. The stub's `delete_network` now
+  refuses an `attr_no_delete` network the way a console does, which is how
+  this was found.
+- **`restore_config` leaves alone every type the backup has no section
+  for.** A section missing from the envelope read as an empty list, so an
+  envelope trimmed by hand to one section ("just put the WLANs back") planned
+  the delete of every network, firewall rule, port profile, lease and port
+  forward on the site. A missing section now means the backup has no opinion
+  on that type: nothing of it is created or deleted, and a warning names the
+  types. An explicit empty list still means the site should have none. A
+  backup written by `backup_config` always carries every section, so it is
+  unaffected.
+- **`audit_network_drift` no longer reports `in_sync: true` over duplicates,
+  nameless extras, or spec keys it never compared.** The controller index kept
+  the last record per name and skipped nameless ones, so a second, wide-open
+  rule sharing a declared rule's name, or a rule with no name, left the audit
+  clean. Spec keys outside a section's field map (a typo such as `subnett`, or
+  `dst_port`) and unknown sections were dropped without a word. Now a name the
+  controller holds twice is a `_duplicate` drift and every copy is compared, a
+  nameless record is an extra named `<unnamed>` with its `id`, and every
+  uncompared key or section is listed in a new `not_compared` field that holds
+  `in_sync` false. Behaviour change: a spec carrying keys the audit cannot
+  compare now reports `in_sync: false`. WLAN `enabled` and firewall rule
+  `src_port` / `dst_port` are now compared.
+- **The uvx and pipx install commands now start the server.** The docs said
+  `MCP_TRANSPORT=stdio` was "set automatically" when `mcp-unifi` is launched
+  as a console script. It is not: the default transport is Streamable HTTP, and
+  without `MCP_UNIFI_AUTH_TOKENS` the server exits with "HTTP transport
+  requires MCP_UNIFI_AUTH_TOKENS", so every `uvx ... mcp-unifi`,
+  `pipx`-installed `mcp-unifi` and `claude mcp add --transport stdio` command in
+  the README and docs site gave a client a dead server. Every one of them now
+  sets `MCP_TRANSPORT=stdio`, the false sentence is gone, and a drift test
+  fails if a documented launch of the console script chooses no transport. The
+  Claude Desktop Streamable HTTP example also lacked the `Authorization`
+  header and would have got a 401; it has one now. **If you copied an install
+  command from an earlier README, add `MCP_TRANSPORT=stdio`.** (The default
+  transport is unchanged.)
+- **The tracing install command no longer installs someone else's package.**
+  `docs/operations.md` and the tracing warning in `telemetry.py` told you to
+  run `pip install 'mcp-unifi[otel]'`. This project is not published on PyPI,
+  and the package of that name there is an unrelated project by another
+  author. Both now say `pip install 'mcp-unifi[otel] @
+  git+https://github.com/pete-builds/mcp-unifi'`. The operations page also
+  states what the published container image does with tracing: it has only the
+  inert OpenTelemetry API, so `MCP_UNIFI_OTEL_ENABLED=true` there exports
+  nothing, and tracing from a container needs your own image with the `otel`
+  extra. A drift test now fails on any documented install of the bare package
+  name.
+- **The dry-run and audit guide describes what the server does.** The sample
+  audit record showed fields that do not exist (`stub_mode`, `dry_run`,
+  `result_shape`) and a `"<scrubbed>"` marker; the real record has `args`,
+  `result`, `success`, `error`, `latency_ms`, `client_id`, `denied_by` and
+  `schema`, and the scrub marker is `"***"`. The page now shows a record the
+  server wrote, and its `create_vlan` and `create_iot_network` previews are
+  real output. The replay section listed `--tool`, `--controller` and
+  `--apply`, none of which exist; it now lists `--real`, `--target-controller`,
+  `--i-mean-it` and `--json`, the exit codes, the three kinds of event replay
+  skips (refused at capture, recorded for another controller, or carrying
+  redacted arguments, which covers every `confirm_destructive_action`), that
+  replay honours read-only mode, and that a real replay is itself audited
+  under the client id `mcp-unifi-replay`. It also corrects `success`: a tool
+  that returns an error envelope is recorded with `success: true`, and a
+  cancelled call with `success: false`.
+- **Pinned and stale references in the docs are gone.** The SBOM download
+  pointed at a release asset that does not exist (`sbom.cdx.json` under
+  `v0.5.0-rc.2`; the asset is `sbom.cyclonedx.json`) and the uvx pin example
+  recommended a prerelease from before authentication existed. Both now use
+  `releases/latest/download/` and a `<tag>` placeholder. The `.dxt` pages said
+  the bundle ships a Python runtime; it ships the server and its dependencies
+  and needs Python 3.13 or newer on the machine. The README no longer claims
+  the release workflow auto-bumps `docker-compose.yml` (it verifies the
+  version is already right), that CI jobs gate one another, that the image has
+  no shell, or that the image drops all capabilities (the Helm chart does).
+  The Authentication guide is now in the docs sidebar, and ADRs 0003 and 0007
+  cite settings by name instead of by moved line number.
+
+- **The Network reference describes backup, restore and drift as they
+  behave, and its drift example runs.** The example passed `spec_path`, an
+  argument `audit_network_drift` does not take; it takes `spec_yaml`. The
+  rows for `backup_config`, `restore_config` and `audit_network_drift` now
+  cover blocked and skipped actions, firewall groups, `not_included`,
+  `not_compared`, and that a section missing from a backup is left alone. A
+  docs test now checks every tool-call example against the tool's real
+  arguments.
+- **Smaller corrections.** `/tmp` in the container does not hold the audit
+  log. The image has `/bin/sh`; what it lacks is a login shell and a home
+  directory for its user. The multi-site Helm paragraph pointed at volume
+  settings the chart does not have and now shows the Secret,
+  `extraVolumes` / `extraVolumeMounts` and `MCP_UNIFI_CONTROLLERS_FILE`
+  route. ADR 0005 says `list_events` reports an absent route as unsupported,
+  not as an empty list. `get_credential` documents `card_id` as present but
+  redacted. The configuration page covers the audit sink startup check and
+  the deprecation warning for unprefixed variable names. The pre-commit ruff
+  pin trailed the lockfile by two minor versions and now matches it.
+
+### Security
+
+- **A failed startup no longer prints the secrets it was configured with.**
+  `load_settings` let pydantic's `ValidationError` escape, and that message
+  carries `input_value=` for the object being validated: for a model-level
+  check on `Settings` that is every bound environment variable, bearer tokens
+  and API key included, and for one on `ControllerConfig` it is the whole
+  controller entry. The exception leaves `main()` before logging is
+  configured, so the text went to stderr and the container log, where a
+  healthcheck restart loop repeated it. Reproduced: a mistyped
+  `MCP_UNIFI_DEFAULT_CONTROLLER` printed a live `MCP_UNIFI_AUTH_TOKENS`
+  value, and a malformed controllers YAML printed the line holding the API
+  key through PyYAML's own quoted-line message. `load_settings` now raises
+  `ConfigurationError` built from the error locations and messages only,
+  with the cause chain cut, and a YAML parse error reports line and column
+  without quoting the file. `Settings()` called directly is unchanged.
+- **Controller error bodies are no longer pasted into errors or logs.** Seven
+  raise sites (Network legacy and v2, the Integration API 4xx and 5xx, Protect
+  JSON and binary, Access) put `resp.text[:300]` into the message, so a
+  controller that echoed a rejected record back handed its passphrase or key
+  to the tool result and the audit log. Every client now uses one helper,
+  `clients.errors.describe_error_body`, which keeps only the error fields
+  (`meta.msg`, `code`, `message`, `error`, `detail`), redacts them, masks any
+  value the request itself sent under a sensitive key wherever it reappears
+  in that text ("invalid passphrase [REDACTED]"), cuts each to 200
+  characters, and reports anything else by content type and size. The
+  Integration API's `detail`, which the fallback path logs, goes through the
+  same scrubbing. Error codes callers match on (`api.err.MacUsed`,
+  `api.err.InvalidObject`, Integration `code`) are unchanged. Not covered: a
+  secret the controller holds but the request did not send, written into
+  free text.
+- **A preview token can only be confirmed by the client that asked for it.**
+  `confirm_destructive_action` used to run a queued change for any
+  authenticated client holding the token. The token now records the
+  requesting `client_id`; another client gets the same "unknown or expired
+  token" error and the token stays valid for its owner. The check fails
+  closed: if the identity lookup fails at preview time the token cannot be
+  confirmed, and if it fails at confirm time the call is refused. Stdio and
+  HTTP with auth off are unchanged, since both calls have no identity.
+- **A cancelled tool call is now in the audit log.** The audit decorator
+  caught `Exception`, and a cancellation raises `CancelledError`, which is not
+  one. A call cancelled after its request reached the controller (a delete
+  already sent, say) therefore left no record at all, and a client could
+  cancel on purpose to keep its own writes out of the log. A cancelled call
+  now writes exactly one record with `success: false` and an `error` saying
+  the call was cancelled and the outcome at the controller is unknown, then
+  the cancellation propagates unchanged. The audit write is run to completion
+  even while the request is being cancelled, so it cannot be cut off halfway.
+  Operators reading the log will see these records for the first time.
+- **`mcp-unifi-replay` no longer replays redacted secrets.** The audit log
+  scrubs secrets before writing, so a recorded `update_wlan` that set a
+  passphrase holds `***` in its arguments. Replay sent that as recorded: the
+  replayed call set the WLAN passphrase to the literal `***` and counted as a
+  success. Any event whose arguments hold the redaction sentinel anywhere
+  (nested objects and lists included) is now skipped with a reason saying its
+  secrets were redacted and it cannot be replayed faithfully. This includes
+  every recorded `confirm_destructive_action`, whose token is always redacted
+  and which could never succeed on replay anyway.
+- **Log records redact a sensitive `extra=` key at the top level.** The JSON
+  formatter scrubbed the value of each `extra=` field but never looked at the
+  field's own name, so `logger.info("x", extra={"api_key": k})` logged `k` in
+  clear (only a sensitive key nested inside an extra was caught). The whole
+  extras dict now goes through the shared redaction rules. No call in the
+  package passed such a key, so this closes a trap rather than a live leak.
+- **Access PINs, NFC card numbers and Protect stream handles are redacted.**
+  `pin_code`, `card_id`, `nfc_id`, `rtspAlias` and `rtspUrl` matched no
+  redaction pattern, so a PIN, a cloneable card number, or a camera stream URL
+  carrying its access alias reached the model and the audit log in clear. They
+  are now redacted on every output path. No tool takes any of them back as an
+  argument (credentials and cameras are addressed by `id`), and the PIN
+  record's `pin_length` and the `isRtspEnabled` flag stay visible.
+  **`get_credential` now shows `card_id` as `[REDACTED]`.**
+- **The preview-then-confirm registry is bounded.** Every destructive preview
+  holds a resource snapshot for five minutes and a `restore_config` preview
+  holds a whole restore plan, with no limit on how many one caller could
+  open. A client may now hold 50 unconfirmed previews and the server 500 in
+  total; past either limit the destructive tool refuses the new preview with
+  a message saying to confirm or let earlier ones expire. Nothing is evicted,
+  so one client at its limit never costs another client a pending action.
+
+## [0.27.0] - 2026-10-20
+
+### Added
+
+- **Zone-Based Firewall policy writes**
+  ([ADR 0009](docs/decisions/0009-zone-policy-writes-use-the-integration-api-only.md)).
+  `create_firewall_policy`, `update_firewall_policy` and
+  `delete_firewall_policy` write zone policies through
+  `/proxy/network/integration/v1` only. Policies are addressed by v1 id or
+  exact name, zones by name, networks by their private `_id`. Only
+  user-defined policies can be edited or deleted; delete goes through the
+  confirm token. A console refusal comes back with the console's own message
+  and is never replayed on the private API. Bodies follow the published
+  Network 10.6.106 reference and have **not yet been sent to a zone-based
+  console**.
+
+### Changed
+
+- **The provisioning composites are zone-aware.** On a site running the
+  Zone-Based Firewall, `create_iot_network` and `create_guest_network` create a
+  BLOCK zone policy (new subnet to main LAN subnet) and
+  `provision_homelab_service` creates an ALLOW zone policy (`Internal` to the
+  service IP on its TCP ports) in place of the legacy rule, with the same
+  rollback. Dry runs preview the policy. Legacy sites and `write_api: private`
+  behave exactly as before.
+- **`restore_config` skips legacy firewall rules on a zone-based site** and
+  warns with the count, instead of replaying them into rulesets the site no
+  longer uses.
+
+### Fixed
+
+- **`x_iapp_key` leaked through every WLAN tool.** The inter-AP roaming key
+  sits next to `x_passphrase` on a wlanconf record and no redaction pattern
+  matched it, so `list_wlans`, `create_wlan` and `update_wlan` returned it in
+  clear. It is now redacted on output and in the audit log, and
+  `private_preshared_keys_enabled`, a boolean that `preshared_key` was
+  swallowing, is reported again. Reported in the monoti fork.
+- **`restore_config`'s `backup_json` argument is scrubbed from the audit log.**
+  `backup_config` strips secrets before it emits an envelope, but the argument
+  is whatever the caller pasted and the log kept it whole.
+- **The pinned certificate is read once, at startup.** The trust anchor,
+  the exact-match check and the fingerprint on the startup line now all
+  come from the bytes validation loaded, and one TLS context serves every
+  client for a controller. Before, each was re-read from `pinned_cert` on
+  use, so a file replaced under a running server could change what a new
+  connection trusted without a restart or a startup check. Re-pinning
+  now takes effect on restart, which is when the new pin is validated.
+  File-backed secrets and pins share one reader with one error shape.
+
+## [0.26.0] - 2026-10-17
+
+### Added
+
+- **Network and WLAN writes go through the official Integration API**
+  ([ADR 0008](docs/decisions/0008-network-and-wlan-writes-use-the-integration-api.md)).
+  Create, update and delete for networks and WLANs now use
+  `/proxy/network/integration/v1` whenever the request maps onto it exactly:
+  corporate networks (name, VLAN, subnet, DHCP range and lease, enabled,
+  internet access, isolation, mDNS) and WPA2-personal, non-guest WLANs on the
+  default AP group (name, enabled, hidden, network, passphrase, band). Guest
+  networks, IPv6, and WLANs that are guest, enterprise, open, WPA3, 6 GHz,
+  scheduled or AP-group targeted stay on the private API. Tool inputs and
+  outputs are unchanged: private `_id` values in, private records out, mapped
+  through each record's `external_id`. A 4xx from the console, or firmware
+  without the route, falls back to the private API; a 5xx or timeout is never
+  replayed on the other surface. Each v1 write logs at INFO with
+  `write_api: integration`; each fallback logs a WARNING carrying the console's
+  own message. Verified live on a UCG-Fiber (Network 10.6.106): every
+  operation ran through v1 and read back correctly on the private API.
+- **`write_api` per controller (`UNIFI_WRITE_API`), `auto` by default.**
+  `private` keeps every write on the private API, the pre-0.26.0 behavior.
+- **`scripts/probe_integration_api.py`: a repeatable, read-only probe of the
+  official Integration API.** It sends GET requests only, using the server's own
+  env vars, and reports which `/proxy/network/integration/v1` resources a console
+  serves, cross-checked against the private API this server writes through. Two
+  controls run first (a wrong key must be rejected, a fake route must 404) and a
+  failed control exits 2. It never prints the API key or a response body. Runs
+  from a checkout or piped into a running container with
+  `docker exec -i mcp-unifi python - < scripts/probe_integration_api.py`.
+  Linted and type-checked in CI with the rest of the source.
+
+### Changed
+
+- **[ADR 0005](docs/decisions/0005-writes-stay-on-the-private-network-api.md)
+  re-probed on UniFi Network 10.6.106.** Its reversal condition is now met for
+  networks and WLANs, which the official API serves with live data; firewall
+  appears there only as zone policies, and port forwards, static routes, DHCP
+  reservations and port profiles are still absent. The record keeps its decision,
+  because no code has moved, and states that the hybrid alternative is reopened.
+  It now points at ADR 0008, which supersedes it for network and WLAN
+  writes.
 
 ## [0.25.0] - 2026-10-01
 

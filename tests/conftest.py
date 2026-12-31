@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import logging
+from collections.abc import Callable, Iterator
 
 import pytest
+from respx.mocks import HTTPCoreMocker
 
-from mcp_unifi import audit, telemetry
+from mcp_unifi import audit, authority, telemetry
 from mcp_unifi.clients import retry as _retry
 from mcp_unifi.clients.stubs import StubState
 from mcp_unifi.config import Settings
@@ -24,6 +26,52 @@ def _no_tracing_by_default() -> Iterator[None]:
     telemetry.reset_tracer()
     yield
     telemetry.reset_tracer()
+
+
+@pytest.fixture(autouse=True)
+def _token_approval_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the suite's tool tests with the approval gate off (ADR 0014).
+
+    Most tests drive high and critical tools through ``server.call_tool`` or a
+    client with no elicitation handler, to test what the tool does. With the
+    gate on there is nobody to ask, so every one of them would be refused.
+    ``tests/test_approval.py`` builds its servers with ``approval="elicit"``
+    explicitly (an init argument beats this variable) and checks the default
+    with the variable removed.
+    """
+    monkeypatch.setenv("MCP_UNIFI_APPROVAL", "token")
+
+
+@pytest.fixture(autouse=True)
+def _writable_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Show the suite the write tools, as upstream's default does.
+
+    This fork starts read-only. Most tests here come from upstream and call write
+    tools without saying so. ``tests/test_write_gate.py`` and
+    ``tests/test_config.py`` check the real default with the variable removed.
+    """
+    monkeypatch.setenv("MCP_UNIFI_READONLY", "false")
+
+
+@pytest.fixture(autouse=True)
+def _respx_counts_as_a_mock_transport(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """Let a respx-mocked write through without an operator grant.
+
+    respx patches httpcore and leaves the real httpx transport in place, so the
+    grant boundary (``mcp_unifi.authority``) sees a real controller. While a
+    respx router is active no request can leave the process. A test module that
+    is about the boundary itself opts out with ``pytest.mark.grant_boundary``.
+    """
+    if request.node.get_closest_marker("grant_boundary") is not None:
+        return
+    real = authority._is_mock_transport
+    monkeypatch.setattr(
+        authority,
+        "_is_mock_transport",
+        lambda client, url: bool(HTTPCoreMocker.routers) or real(client, url),
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -58,6 +106,69 @@ def _isolated_audit_log(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> It
     finally:
         audit.set_audit_log(None)
         reset_pending_actions()
+
+
+#: Every environment variable that shapes ``Settings``. One list, so a test
+#: file that wants a clean slate gets the same slate as every other.
+UNIFI_ENV_VARS: tuple[str, ...] = (
+    "STUB_MODE",
+    "UNIFI_HOST",
+    "UNIFI_API_KEY",
+    "UNIFI_API_KEY_FILE",
+    "UNIFI_PORT",
+    "UNIFI_SITE",
+    "UNIFI_VERIFY_SSL",
+    "UNIFI_PINNED_CERT",
+    "UNIFI_PROTECT_API",
+    "UNIFI_ACCESS_HOST",
+    "UNIFI_ACCESS_API_KEY",
+    "UNIFI_ACCESS_API_KEY_FILE",
+    "UNIFI_ACCESS_PORT",
+    "UNIFI_OS_USERNAME",
+    "UNIFI_OS_PASSWORD",
+    "UNIFI_OS_PASSWORD_FILE",
+    "IOT_SUBNET_TEMPLATE",
+    "IOT_DHCP_START_OFFSET",
+    "IOT_DHCP_STOP_OFFSET",
+    "MCP_TRANSPORT",
+    "MCP_HOST",
+    "MCP_PORT",
+    "LOG_LEVEL",
+    "LOG_FORMAT",
+    "MCP_UNIFI_CONTROLLERS_FILE",
+    "MCP_UNIFI_AUTH_TOKENS",
+    "MCP_UNIFI_AUTH_TOKEN_FILE",
+    "MCP_UNIFI_CLIENT_ID",
+    "MCP_UNIFI_AUTH_REQUIRED",
+    "MCP_UNIFI_POLICY_FILE",
+)
+
+
+@pytest.fixture
+def clean_unifi_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing from a developer's shell or ``.env`` may shape the test."""
+    for var in UNIFI_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture
+def config_warnings(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[], list[str]]:
+    """The WARNING lines ``mcp_unifi.config`` has emitted so far, as messages."""
+    # Importing scripts/generate_tool_manifest.py (as its test does) leaves every
+    # module enabled for the rest of the process, and Access without a hub warns.
+    monkeypatch.delenv("MCP_UNIFI_MODULES_ENABLED", raising=False)
+    caplog.set_level(logging.WARNING)
+
+    def _messages() -> list[str]:
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "mcp_unifi.config" and r.levelno == logging.WARNING
+        ]
+
+    return _messages
 
 
 @pytest.fixture
@@ -123,6 +234,9 @@ def real_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[Settings]:
         unifi_port=443,
         unifi_site="default",
         unifi_api_key="test-api-key-1234",
+        # The existing real-backend tests mock private routes only. The
+        # Integration API path has its own tests (test_integration_writes.py).
+        unifi_write_api="private",
         log_format="text",
         auth_required=False,
         readonly=False,

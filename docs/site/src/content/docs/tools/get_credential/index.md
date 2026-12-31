@@ -6,13 +6,14 @@ draft: false
 
 # `get_credential`
 
+**Risk tier:** `medium` ([what the tiers mean](/mcp-unifi/guides/security/#risk-tiers))
+
 Fetch one credential's full record by ID.
 
 Side effects: None (read-only).
 
-Same shape as one entry from ``list_credentials`` plus any
-type-specific fields (``card_id`` for NFC, ``pin_length`` for PIN,
-``device_label`` for mobile).
+A ``list_credentials`` entry plus type fields (``pin_length``,
+``device_label``); an NFC ``card_id`` is redacted.
 
 ## Example
 

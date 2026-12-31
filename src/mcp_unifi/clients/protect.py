@@ -23,7 +23,12 @@ from typing import Any, Literal
 
 import httpx
 
-from mcp_unifi.clients.errors import DiagnosticError
+from mcp_unifi.clients.errors import (
+    DiagnosticError,
+    describe_error_body,
+    mark_gateway_ambiguous,
+    parse_json_body,
+)
 from mcp_unifi.clients.ids import path_segment
 from mcp_unifi.clients.retry import request_with_retry
 from mcp_unifi.models import UniFiRecord
@@ -103,10 +108,15 @@ class ProtectClient:
             json=json,
         )
         if resp.status_code >= 400:
-            raise DiagnosticError(f"Protect {method} {path} returned {resp.status_code}")
+            error = DiagnosticError(
+                f"Protect {method} {path} returned {resp.status_code}"
+                f"{describe_error_body(resp, json)}"
+            )
+            mark_gateway_ambiguous(error, method, resp.status_code, read=False)
+            raise error
         if not resp.content:
             return None
-        return resp.json()
+        return parse_json_body(resp, f"Protect {method} {path}", writes=method != "GET")
 
     async def _request_bytes(self, method: str, path: str) -> bytes:
         """Issue a binary-returning request (snapshots, thumbnails) with one retry.
@@ -123,7 +133,9 @@ class ProtectClient:
             error_cls=DiagnosticError,
         )
         if resp.status_code >= 400:
-            raise DiagnosticError(f"Protect {method} {path} returned {resp.status_code}")
+            raise DiagnosticError(
+                f"Protect {method} {path} returned {resp.status_code}{describe_error_body(resp)}"
+            )
         return resp.content
 
     @staticmethod
@@ -138,9 +150,18 @@ class ProtectClient:
 
     @staticmethod
     def _ensure_list(result: Any) -> list[UniFiRecord]:
+        """A list read's records. No body is an empty list; any other shape raises.
+
+        Turned into ``[]``, an error object read as "no cameras" or "no motion".
+        """
+        if result is None:
+            return []
         if isinstance(result, list):
             return [item for item in result if isinstance(item, dict)]
-        return []
+        raise DiagnosticError(
+            f"Protect returned {type(result).__name__} where a list was expected; "
+            "the console's API may have changed"
+        )
 
     def _require_internal(self, operation: str) -> None:
         if self.api_mode == "integration":

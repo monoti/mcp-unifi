@@ -6,18 +6,15 @@ draft: false
 
 # `list_visitors`
 
+**Risk tier:** `medium` ([what the tiers mean](/mcp-unifi/guides/security/#risk-tiers))
+
 List every visitor pass on the controller (active and expired).
 
 Side effects: None (read-only).
 
-Returns one record per visitor with ``id``, ``first_name``,
-``last_name``, ``full_name``, ``email``, ``host_user_id``,
-``valid_from`` (ms), ``valid_until`` (ms), and ``status``.
-
-``pass_code`` is **redacted** to ``"[REDACTED]"``. It is the code that
-opens the door, not the record's identifier — ``id`` is, and ``id``
-still comes back, so ``get_visitor`` and every other lookup still
-work. Read the code from the Access UI if you need to reissue it.
+Returns per visitor ``id``, ``first_name``, ``last_name``, ``full_name``,
+``email``, ``host_user_id``, ``valid_from``, ``valid_until`` (ms) and
+``status``. ``pass_code`` (the door code) is always ``"[REDACTED]"``.
 
 ## Example
 

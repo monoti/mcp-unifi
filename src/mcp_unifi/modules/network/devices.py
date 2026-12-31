@@ -21,12 +21,18 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from mcp_unifi.annotations import DESTRUCTIVE, READ_ONLY, WRITE_IDEMPOTENT
+from mcp_unifi.backends import write_lock
 from mcp_unifi.clients.errors import safe_error
 from mcp_unifi.clients.unifi import UniFiError
 from mcp_unifi.dispatcher import resolve_backend
 from mcp_unifi.modules._audit import audited
 from mcp_unifi.modules._params import (
     BoundedName,
+    ChannelWidth,
+    MinRssiDbm,
+    PortIndex,
+    RadioBand,
+    TxPowerMode,
 )
 from mcp_unifi.modules.network._common import format_json, make_err
 from mcp_unifi.redaction import redact
@@ -48,9 +54,55 @@ _BAND_BY_RADIO: dict[str, str] = {v: k for k, v in _RADIO_BY_BAND.items()}
 
 _TX_POWER_MODES: frozenset[str] = frozenset({"auto", "high", "medium", "low", "custom"})
 
-#: What ``list_devices(compact=True)`` keeps per device (issue #124, item 12).
-_COMPACT_DEVICE_FIELDS: tuple[str, ...] = ("_id", "name", "mac", "model", "type", "ip", "state")
+#: What ``list_devices`` keeps per device by default (``compact=True``). The
+#: seven identity fields from issue #124 item 12, plus the status fields an
+#: inventory or health question reads next and that ``diagnose_site`` cites in
+#: its findings: ``adopted``, ``version``, ``upgradable``,
+#: ``upgrade_to_firmware``, ``uptime``, ``num_sta``, ``satisfaction``. CPU and
+#: memory (``system-stats``) are left to ``get_device_stats``, the call
+#: ``diagnose_site`` names for them. A field the controller did not send is
+#: left out, not sent as null. A full device record runs to tens of kilobytes.
+COMPACT_DEVICE_FIELDS: tuple[str, ...] = (
+    "_id",
+    "name",
+    "mac",
+    "model",
+    "type",
+    "ip",
+    "state",
+    "adopted",
+    "version",
+    "upgradable",
+    "upgrade_to_firmware",
+    "uptime",
+    "num_sta",
+    "satisfaction",
+)
 _CHANNEL_WIDTHS: frozenset[int] = frozenset({20, 40, 80, 160, 240, 320})
+
+#: Standard 20 MHz channel numbers per radio. Deliberately not regulatory:
+#: which of these a given country allows is the controller's call, and it
+#: knows the site's country code. A number outside these sets is not a
+#: channel on that band anywhere.
+_CHANNELS_BY_RADIO: dict[str, frozenset[int]] = {
+    "ng": frozenset(range(1, 15)),
+    "na": frozenset([*range(36, 65, 4), *range(100, 145, 4), *range(149, 166, 4)]),
+    "6e": frozenset(range(1, 234, 4)),
+}
+
+#: Widths that exist on each band. 2.4 GHz is about 83 MHz wide in total, and
+#: 320 MHz channels exist only at 6 GHz.
+_WIDTHS_BY_RADIO: dict[str, frozenset[int]] = {
+    "ng": frozenset({20, 40}),
+    "na": frozenset({20, 40, 80, 160, 240}),
+    "6e": _CHANNEL_WIDTHS,
+}
+
+_CHANNEL_HINT: dict[str, str] = {
+    "ng": "use 1-14",
+    "na": "use 36-64, 100-144 or 149-165, in steps of 4",
+    "6e": "use 1-233 in steps of 4 (1, 5, 9, ...)",
+}
 
 
 def _resolve_radio(band: str) -> str | None:
@@ -141,33 +193,41 @@ async def _fetch_device(backend: Backend, device_mac: str) -> tuple[UniFiRecord,
     return device, device_id
 
 
+def _has_port(device: UniFiRecord, port_idx: int) -> bool:
+    """``True`` when ``port_idx`` appears in the device's own ``port_table``.
+
+    A device with no port table has no switch ports to override. Mirrors the
+    check both backends make before writing, so a dry run refuses what the
+    real call would refuse.
+    """
+    table = device.get("port_table")
+    if not isinstance(table, list):
+        return False
+    return any(isinstance(p, dict) and p.get("port_idx") == port_idx for p in table)
+
+
 def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> None:
     err = make_err(settings)
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_devices", mutates=False)
-    async def list_devices(controller: str = "default", compact: bool = False) -> str:
+    @audited("list_devices", mutates=False, risk="low")
+    async def list_devices(controller: str = "default", compact: bool = True) -> str:
         """List every UniFi device adopted by this controller.
 
         Side effects: None (read-only).
 
-        Returns one record per device (gateway, AP, switch). By default that
-        is the full controller record (``_id``, ``mac``, ``type``, ``model``,
-        ``name``, ``ip``, ``version``, ``state``, ``uptime``, ``num_sta``,
-        ``satisfaction`` and every other field the controller carries, which
-        runs to roughly 35 KB per device). With ``compact=True`` each record
-        is reduced to ``_id``, ``name``, ``mac``, ``model``, ``type``, ``ip``
-        and ``state``, which is what an inventory or "which AP is that"
-        question needs and fits a context window at any fleet size.
+        Returns one record per gateway, AP or switch with ``_id``, ``name``,
+        ``mac``, ``model``, ``type``, ``ip``, ``state``, ``adopted``, ``version``,
+        ``upgradable``, ``upgrade_to_firmware``, ``uptime``, ``num_sta`` and
+        ``satisfaction`` (fields the controller did not send are left out). CPU
+        and memory are in ``get_device_stats``.
+        ``compact=False`` returns the full controller record (about 35 KB each).
 
-        Example: list_devices(controller="default", compact=True)
+        Example: list_devices(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            compact: ``True`` returns the seven identity fields per device
-                instead of the full record. Default ``False`` keeps the
-                existing full output.
+            controller: Name of the UniFi controller to target.
+            compact: ``False`` returns the full controller record per device.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -177,7 +237,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             devices = await backend.list_devices()
             if compact:
                 devices = [
-                    {key: d.get(key) for key in _COMPACT_DEVICE_FIELDS}
+                    {key: d[key] for key in COMPACT_DEVICE_FIELDS if key in d}
                     for d in devices
                     if isinstance(d, dict)
                 ]
@@ -187,7 +247,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=DESTRUCTIVE)
-    @audited("restart_device", mutates=True)
+    @audited("restart_device", mutates=True, risk="high")
     async def restart_device(
         mac: str,
         controller: str = "default",
@@ -195,39 +255,39 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Restart an adopted UniFi device (gateway, AP, or switch).
 
-        Side effects:
-        - Issues a soft reboot. The device is unreachable for ~60 seconds.
-        - Wireless clients on a restarted AP will be disconnected and must
-          re-associate.
-        - Restarting a gateway interrupts WAN/LAN traffic for the duration
-          of the reboot.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): a soft reboot, about
+        60 seconds offline. An AP's wireless clients disconnect; a gateway
+        restart interrupts WAN and LAN traffic.
 
         Example: restart_device(mac="aa:bb:cc:00:00:01")
 
         Args:
             mac: Device MAC address (from ``list_devices``).
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
-        if dry_run:
-            return format_json(
-                {
-                    "dry_run": True,
-                    "controller": controller,
-                    "would_apply": {"action": "restart", "mac": mac},
-                    "summary": f"Would restart device {mac}",
-                }
-            )
         try:
             backend = resolve_backend(registry, controller)
-            ok = await backend.restart_device(mac)
+            # Resolve first, for the dry run and the real call alike: the real
+            # backend treats any devmgr answer as success, so without this
+            # lookup an unknown MAC was never reported as "not found".
+            device = await backend.get_device_by_mac(mac)
+            if device is None:
+                return err(f"device {mac} not found")
+            device_mac = str(device.get("mac") or mac)
+            if dry_run:
+                return format_json(
+                    {
+                        "dry_run": True,
+                        "controller": controller,
+                        "would_apply": {"action": "restart", "mac": device_mac},
+                        "summary": f"Would restart device {device_mac}",
+                    }
+                )
+            ok = await backend.restart_device(device_mac)
             if not ok:
                 return err(f"device {mac} not found")
-            return format_json({"restarted": True, "mac": mac})
+            return format_json({"restarted": True, "mac": device_mac})
         except UniFiError as exc:
             logger.exception("restart_device failed", extra={"mac": mac})
             return err(safe_error(exc))
@@ -237,7 +297,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # physically starts flashing and stays that way until something turns it off.
     # A control that let an agent change what the hardware is doing in the room
     # while calling itself read-only would be misnamed.
-    @audited("locate_device", mutates=True)
+    @audited("locate_device", mutates=True, risk="medium")
     async def locate_device(
         mac: str,
         on: bool = True,
@@ -246,48 +306,47 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Toggle the LED locate beacon on a device.
 
-        Side effects:
-        - The physical device flashes its status LED until ``on=False`` is
-          sent (or it reboots). Helpful for finding which physical AP or
-          switch maps to a controller record.
-        - No traffic impact.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): the device flashes
+        its LED until ``on=False`` or a reboot. No traffic impact.
 
         Example: locate_device(mac="aa:bb:cc:00:00:01", on=True)
 
         Args:
             mac: Device MAC address (from ``list_devices``).
             on: ``True`` (default) starts the flash; ``False`` stops it.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
-        if dry_run:
-            return format_json(
-                {
-                    "dry_run": True,
-                    "controller": controller,
-                    "would_apply": {"action": "locate", "mac": mac, "on": on},
-                    "summary": f"Would set locate beacon on {mac} to {on}",
-                }
-            )
         try:
             backend = resolve_backend(registry, controller)
-            ok = await backend.locate_device(mac, on)
+            # Same lookup as restart_device: the real backend does not report
+            # an unknown MAC, so the tool has to.
+            device = await backend.get_device_by_mac(mac)
+            if device is None:
+                return err(f"device {mac} not found")
+            device_mac = str(device.get("mac") or mac)
+            if dry_run:
+                return format_json(
+                    {
+                        "dry_run": True,
+                        "controller": controller,
+                        "would_apply": {"action": "locate", "mac": device_mac, "on": on},
+                        "summary": f"Would set locate beacon on {device_mac} to {on}",
+                    }
+                )
+            ok = await backend.locate_device(device_mac, on)
             if not ok:
                 return err(f"device {mac} not found")
-            return format_json({"locating": on, "mac": mac})
+            return format_json({"locating": on, "mac": device_mac})
         except UniFiError as exc:
             logger.exception("locate_device failed", extra={"mac": mac})
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("set_port_state", mutates=True)
+    @audited("set_port_state", mutates=True, risk="high")
     async def set_port_state(
         device_mac: str,
-        port_idx: int,
+        port_idx: PortIndex,
         enable: bool | None = None,
         poe_mode: str = "",
         portconf_id: str = "",
@@ -296,54 +355,53 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Override settings on a single switch port.
 
-        Side effects:
-        - Modifies one port's ``enable``, ``poe_mode``, and/or
-          ``portconf_id`` on the named switch without touching the others.
-        - Disabling a port immediately drops the link; powered devices on
-          that port (PoE cameras, APs) will go offline.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews):
+        - Changes one port's ``enable``, ``poe_mode`` and/or ``portconf_id``;
+          other ports are untouched.
+        - Disabling a port drops the link at once; PoE devices on it (cameras,
+          APs) go offline.
+        - Refused when ``port_idx`` is not in the device's ``port_table``.
 
         Example: set_port_state(device_mac="aa:bb:cc:00:00:01", port_idx=5, enable=True, poe_mode="auto")
 
         Args:
             device_mac: Switch MAC address (from ``list_devices``).
             port_idx: 1-based port index.
-            enable: ``True`` to bring the port up, ``False`` to disable.
-                ``None`` (default) leaves it unchanged.
-            poe_mode: ``"auto"``, ``"passive24v"``, ``"passthrough"``,
-                ``"off"``, or empty to leave unchanged.
-            portconf_id: ``_id`` of a port profile to apply, or empty to
-                leave unchanged.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            enable: ``True`` brings the port up, ``False`` disables it. ``None``
+                (default) leaves it unchanged.
+            poe_mode: ``"auto"``, ``"passive24v"``, ``"passthrough"``, ``"off"``,
+                or empty to leave unchanged.
+            portconf_id: ``_id`` of a port profile to apply, or empty.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         if enable is None and not poe_mode and not portconf_id:
             return err("set_port_state requires at least one of enable, poe_mode, portconf_id")
-        if dry_run:
-            override: dict[str, object] = {"port_idx": port_idx}
-            if enable is not None:
-                override["enable"] = enable
-            if poe_mode:
-                override["poe_mode"] = poe_mode
-            if portconf_id:
-                override["portconf_id"] = portconf_id
-            return format_json(
-                {
-                    "dry_run": True,
-                    "controller": controller,
-                    "would_apply": {
-                        "action": "set_port_state",
-                        "device_mac": device_mac,
-                        "override": override,
-                    },
-                    "summary": f"Would update port {port_idx} on {device_mac}",
-                }
-            )
         try:
             backend = resolve_backend(registry, controller)
+            if dry_run:
+                device = await backend.get_device_by_mac(device_mac)
+                if device is None or not _has_port(device, port_idx):
+                    return err(f"device {device_mac} or port {port_idx} not found")
+                override: dict[str, object] = {"port_idx": port_idx}
+                if enable is not None:
+                    override["enable"] = enable
+                if poe_mode:
+                    override["poe_mode"] = poe_mode
+                if portconf_id:
+                    override["portconf_id"] = portconf_id
+                return format_json(
+                    {
+                        "dry_run": True,
+                        "controller": controller,
+                        "would_apply": {
+                            "action": "set_port_state",
+                            "device_mac": device_mac,
+                            "override": override,
+                        },
+                        "summary": f"Would update port {port_idx} on {device_mac}",
+                    }
+                )
             updated = await backend.set_port_state(
                 device_mac,
                 port_idx,
@@ -364,27 +422,22 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_device_radios", mutates=False)
+    @audited("get_device_radios", mutates=False, risk="low")
     async def get_device_radios(device_mac: str, controller: str = "default") -> str:
         """Show per-radio RF settings for an access point.
 
-        Side effects: None (read-only). Use this before any
-        ``set_radio_*`` call to see the current values you are about to
-        change.
+        Side effects: None (read-only). Read it before any ``set_radio_*`` call.
 
-        Returns the device identity plus one record per radio with
-        ``radio`` (UniFi id: ``ng``=2.4GHz, ``na``=5GHz, ``6e``=6GHz), the
-        friendly ``band``, ``channel``, ``ht`` (channel width MHz),
-        ``tx_power_mode`` (``auto`` when unset), ``tx_power``,
-        ``min_rssi_enabled``, ``min_rssi``, and the hardware
-        ``min_txpower``/``max_txpower`` bounds.
+        Returns the device identity plus per radio: ``radio`` (``ng`` 2.4GHz,
+        ``na`` 5GHz, ``6e`` 6GHz), ``band``, ``channel``, ``ht`` (width MHz),
+        ``tx_power_mode``, ``tx_power``, ``min_rssi_enabled``, ``min_rssi``, and
+        the ``min_txpower``/``max_txpower`` bounds.
 
         Example: get_device_radios(device_mac="aa:bb:cc:00:00:02")
 
         Args:
             device_mac: AP MAC address (from ``list_devices``).
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -424,105 +477,100 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(f"unknown band {band!r}: use 2g, 5g, or 6g")
         try:
             backend = resolve_backend(registry, controller)
-            fetched = await _fetch_device(backend, device_mac)
-            if isinstance(fetched, str):
-                return err(fetched)
-            device, device_id = fetched
-            radio_table = device.get("radio_table")
-            if not isinstance(radio_table, list) or not radio_table:
-                return err(f"device {device_mac} has no radios (not an access point?)")
-            merged = _merge_radio_patch(radio_table, radio, patch)
-            if merged is None:
-                return err(f"device {device_mac} has no {radio} ({_BAND_BY_RADIO[radio]}) radio")
-            new_table, before, after = merged
-            if extra_validate and "tx_power" in patch:
-                lo = before.get("min_txpower")
-                hi = before.get("max_txpower")
-                power = patch["tx_power"]
-                if (
-                    isinstance(lo, int)
-                    and isinstance(hi, int)
-                    and isinstance(power, int)
-                    and not lo <= power <= hi
-                ):
+            # The radio table is written back whole, so two bands set at once
+            # must not both start from the same copy.
+            async with write_lock(backend):
+                fetched = await _fetch_device(backend, device_mac)
+                if isinstance(fetched, str):
+                    return err(fetched)
+                device, device_id = fetched
+                radio_table = device.get("radio_table")
+                if not isinstance(radio_table, list) or not radio_table:
+                    return err(f"device {device_mac} has no radios (not an access point?)")
+                merged = _merge_radio_patch(radio_table, radio, patch)
+                if merged is None:
                     return err(
-                        f"power_dbm {power} outside the radio's supported range {lo}-{hi} dBm"
+                        f"device {device_mac} has no {radio} ({_BAND_BY_RADIO[radio]}) radio"
                     )
-            if dry_run:
+                new_table, before, after = merged
+                if extra_validate and "tx_power" in patch:
+                    lo = before.get("min_txpower")
+                    hi = before.get("max_txpower")
+                    power = patch["tx_power"]
+                    if (
+                        isinstance(lo, int)
+                        and isinstance(hi, int)
+                        and isinstance(power, int)
+                        and not lo <= power <= hi
+                    ):
+                        return err(
+                            f"power_dbm {power} outside the radio's supported range {lo}-{hi} dBm"
+                        )
+                if dry_run:
+                    return format_json(
+                        {
+                            "dry_run": True,
+                            "controller": controller,
+                            "would_apply": redact(
+                                {
+                                    "action": action,
+                                    "device_mac": device_mac,
+                                    "radio": radio,
+                                    # radio_table entries, emitted verbatim.
+                                    "before": before,
+                                    "after": after,
+                                }
+                            ),
+                            "summary": f"Would update {radio} radio on {device_mac}",
+                        }
+                    )
+                updated = await backend.update_device(device_id, {"radio_table": new_table})
+                if updated is None:
+                    return err(f"device {device_mac} not found")
                 return format_json(
                     {
-                        "dry_run": True,
-                        "controller": controller,
-                        "would_apply": redact(
-                            {
-                                "action": action,
-                                "device_mac": device_mac,
-                                "radio": radio,
-                                # radio_table entries, emitted verbatim.
-                                "before": before,
-                                "after": after,
-                            }
-                        ),
-                        "summary": f"Would update {radio} radio on {device_mac}",
+                        "updated": True,
+                        "mac": device_mac,
+                        "radio": radio,
+                        "band": _BAND_BY_RADIO[radio],
+                        # radio_table entries, emitted verbatim.
+                        **redact({"before": before, "after": after}),
                     }
                 )
-            updated = await backend.update_device(device_id, {"radio_table": new_table})
-            if updated is None:
-                return err(f"device {device_mac} not found")
-            return format_json(
-                {
-                    "updated": True,
-                    "mac": device_mac,
-                    "radio": radio,
-                    "band": _BAND_BY_RADIO[radio],
-                    # radio_table entries, emitted verbatim.
-                    **redact({"before": before, "after": after}),
-                }
-            )
         except UniFiError as exc:
             logger.exception("%s failed", action, extra={"mac": device_mac, "band": band})
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("set_radio_tx_power", mutates=True)
+    @audited("set_radio_tx_power", mutates=True, risk="high")
     async def set_radio_tx_power(
         device_mac: str,
-        band: str,
-        mode: str,
+        band: RadioBand,
+        mode: TxPowerMode,
         power_dbm: int = 0,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
         """Set the transmit power mode of one radio on an access point.
 
-        Side effects:
-        - Changes the AP's RF footprint. Lowering TX power shrinks coverage;
-          clients at the cell edge may roam to another AP or drop to a lower
-          PHY rate. The radio applies the change within seconds (brief
-          client re-association possible).
-        - Only the targeted radio changes; the device's other radios and
-          settings are read first and written back unchanged.
-        - Mutates controller state. Use dry_run=True to preview the change
-          (including the current value) without applying.
-
-        Read first: call ``get_device_radios`` to see the current mode and
-        the radio's supported dBm range before changing it.
+        Mutates controller state (``dry_run=True`` previews, with the current
+        value):
+        - Lower power shrinks coverage; edge clients may roam or slow down.
+          Brief re-association is possible.
+        - Only this radio changes; the rest of the device is written back as read.
+        - Read ``get_device_radios`` first for the current mode and dBm range.
 
         Example: set_radio_tx_power(device_mac="aa:bb:cc:00:00:02", band="5g", mode="medium")
 
         Args:
             device_mac: AP MAC address (from ``list_devices``).
-            band: ``"2g"``, ``"5g"``, or ``"6g"`` (raw UniFi ids ``ng``,
-                ``na``, ``6e`` also accepted).
-            mode: ``"auto"``, ``"high"``, ``"medium"``, ``"low"``, or
-                ``"custom"`` (requires ``power_dbm``).
-            power_dbm: Exact transmit power in dBm, only used with
-                ``mode="custom"``. Validated against the radio's
-                ``min_txpower``/``max_txpower`` bounds.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            band: ``"2g"``, ``"5g"`` or ``"6g"`` (``ng``, ``na``, ``6e`` accepted).
+            mode: ``"auto"``, ``"high"``, ``"medium"``, ``"low"``, or ``"custom"``
+                (requires ``power_dbm``).
+            power_dbm: Transmit power in dBm for ``mode="custom"``, within the
+                radio's bounds.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         mode_key = mode.strip().lower()
         if mode_key not in _TX_POWER_MODES:
@@ -537,44 +585,34 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         )
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("set_radio_min_rssi", mutates=True)
+    @audited("set_radio_min_rssi", mutates=True, risk="high")
     async def set_radio_min_rssi(
         device_mac: str,
-        band: str,
+        band: RadioBand,
         enabled: bool,
-        rssi_dbm: int = 0,
+        rssi_dbm: MinRssiDbm = 0,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
         """Enable, tune, or disable minimum RSSI on one radio of an AP.
 
-        Side effects:
-        - With min-RSSI enabled, the AP kicks clients whose signal drops
-          below the threshold, forcing them to roam to a closer AP. A
-          threshold set too aggressive (e.g. -60) causes disconnect loops
-          for legitimately distant clients.
-        - Only the targeted radio changes; everything else on the device is
-          read first and written back unchanged.
-        - Mutates controller state. Use dry_run=True to preview the change
-          (including the current value) without applying.
-
-        Read first: call ``get_device_radios`` to see the current state.
-        Typical sticky-client thresholds are -75 to -70 dBm.
+        Mutates controller state (``dry_run=True`` previews, with the current
+        value):
+        - The AP kicks clients below the threshold so they roam. Too aggressive
+          (e.g. -60) causes disconnect loops for distant clients; -75 to -70 dBm
+          is typical.
+        - Only this radio changes; the rest of the device is written back as read.
+        - Read ``get_device_radios`` first.
 
         Example: set_radio_min_rssi(device_mac="aa:bb:cc:00:00:02", band="5g", enabled=True, rssi_dbm=-75)
 
         Args:
             device_mac: AP MAC address (from ``list_devices``).
-            band: ``"2g"``, ``"5g"``, or ``"6g"`` (raw UniFi ids ``ng``,
-                ``na``, ``6e`` also accepted).
-            enabled: ``True`` enforces the threshold; ``False`` turns
-                min-RSSI off for this radio.
-            rssi_dbm: Threshold in dBm (negative, e.g. ``-75``). Required
-                when ``enabled=True``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            band: ``"2g"``, ``"5g"`` or ``"6g"`` (``ng``, ``na``, ``6e`` accepted).
+            enabled: ``True`` enforces the threshold; ``False`` turns it off.
+            rssi_dbm: Threshold in dBm (negative). Required when ``enabled``.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         patch: dict[str, Any] = {"min_rssi_enabled": enabled}
         if enabled:
@@ -588,59 +626,66 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         )
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("set_radio_channel", mutates=True)
+    @audited("set_radio_channel", mutates=True, risk="high")
     async def set_radio_channel(
         device_mac: str,
-        band: str,
+        band: RadioBand,
         channel: str = "",
-        width_mhz: int = 0,
+        width_mhz: ChannelWidth = 0,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
         """Set the channel and/or channel width of one radio on an AP.
 
-        Side effects:
-        - The radio retunes immediately; wireless clients on that band
-          briefly disconnect and re-associate.
-        - On 5GHz, DFS channels (52-144) may add a radar-scan delay before
-          the radio starts serving clients.
-        - Only the targeted radio changes; everything else on the device is
-          read first and written back unchanged.
-        - Mutates controller state. Use dry_run=True to preview the change
-          (including the current value) without applying.
-
-        Read first: call ``get_device_radios`` to see the current channel
-        and width.
+        Mutates controller state (``dry_run=True`` previews, with the current
+        value):
+        - The radio retunes at once; clients on that band briefly reconnect. 5GHz
+          DFS channels (52-144) can add a radar-scan delay.
+        - Only this radio changes; the rest of the device is written back as read.
+        - Channels are checked against the band's 20 MHz channels and widths
+          against the band (2g: 20 or 40; 320 is 6g only); country rules are left
+          to the controller. Read ``get_device_radios`` first.
 
         Example: set_radio_channel(device_mac="aa:bb:cc:00:00:02", band="5g", channel="36", width_mhz=80)
 
         Args:
             device_mac: AP MAC address (from ``list_devices``).
-            band: ``"2g"``, ``"5g"``, or ``"6g"`` (raw UniFi ids ``ng``,
-                ``na``, ``6e`` also accepted).
-            channel: ``"auto"`` or a channel number as a string (e.g.
-                ``"36"``). Empty (default) leaves the channel unchanged.
-            width_mhz: Channel width: 20, 40, 80, 160, 240, or 320.
-                ``0`` (default) leaves the width unchanged.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            band: ``"2g"``, ``"5g"`` or ``"6g"`` (``ng``, ``na``, ``6e`` accepted).
+            channel: ``"auto"`` or a channel number as a string. Empty (default)
+                leaves it unchanged.
+            width_mhz: 20, 40, 80, 160, 240 or 320. ``0`` (default) leaves it
+                unchanged.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         if not channel and width_mhz == 0:
             return err("set_radio_channel requires at least one of channel, width_mhz")
+        # An unknown band is reported by _apply_radio_patch; only a known band
+        # has a channel list to check against.
+        radio = _resolve_radio(band)
         patch: dict[str, Any] = {}
         if channel:
             chan_key = channel.strip().lower()
             if chan_key == "auto":
                 patch["channel"] = "auto"
             elif chan_key.isdigit():
-                patch["channel"] = int(chan_key)
+                number = int(chan_key)
+                if radio is not None and number not in _CHANNELS_BY_RADIO[radio]:
+                    return err(
+                        f"channel {number} is not a {_BAND_BY_RADIO[radio]} channel: "
+                        + _CHANNEL_HINT[radio]
+                    )
+                patch["channel"] = number
             else:
                 return err(f"invalid channel {channel!r}: use 'auto' or a number")
         if width_mhz:
             if width_mhz not in _CHANNEL_WIDTHS:
                 return err(f"invalid width_mhz {width_mhz}: use one of {sorted(_CHANNEL_WIDTHS)}")
+            if radio is not None and width_mhz not in _WIDTHS_BY_RADIO[radio]:
+                return err(
+                    f"width_mhz {width_mhz} does not exist on {_BAND_BY_RADIO[radio]}: use one "
+                    f"of {sorted(_WIDTHS_BY_RADIO[radio])}"
+                )
             patch["ht"] = str(width_mhz)
         return await _apply_radio_patch(
             "set_radio_channel", device_mac, band, patch, controller, dry_run
@@ -651,7 +696,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # traffic impact) but it is still a persisted PUT to the controller's
     # device record, and it is the identifier every other tool's output and
     # every dashboard reads back. Cosmetic writes are still writes.
-    @audited("rename_device", mutates=True)
+    @audited("rename_device", mutates=True, risk="medium")
     async def rename_device(
         device_mac: str,
         name: BoundedName,
@@ -660,21 +705,16 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Rename an adopted UniFi device (AP, switch, or gateway).
 
-        Side effects:
-        - Cosmetic only: changes the display name in the controller and in
-          tool output. No RF or traffic impact, no client disconnects.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): display name only,
+        no RF or traffic impact.
 
         Example: rename_device(device_mac="aa:bb:cc:00:00:02", name="Bedroom AP")
 
         Args:
             device_mac: Device MAC address (from ``list_devices``).
             name: New display name. Must be non-empty.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         new_name = name.strip()
         if not new_name:

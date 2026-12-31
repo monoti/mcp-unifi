@@ -24,12 +24,16 @@ from mcp_unifi.modules.network import (
     content_filtering,
     devices,
     dhcp,
+    diagnose,
     drift,
     dynamic_dns,
     firewall,
+    firewall_policies,
+    firmware,
     guest_portal,
     honeypot,
     ipv6,
+    mdns,
     observability,
     port_forwards,
     port_profiles,
@@ -61,17 +65,23 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # broken" tool, and it is the only one that still answers when the UniFi
     # Network application itself is down.
     console.register(mcp, settings, registry)
+    # The one-call site diagnosis sits beside it: the first tool to reach for
+    # when the question is "is my network healthy?".
+    diagnose.register(mcp, settings, registry)
     vlans.register(mcp, settings, registry)
     ipv6.register(mcp, settings, registry)
     wlans.register(mcp, settings, registry)
     guest_portal.register(mcp, settings, registry)
+    mdns.register(mcp, settings, registry)
     firewall.register(mcp, settings, registry)
+    firewall_policies.register(mcp, settings, registry)
     routing.register(mcp, settings, registry)
     traffic.register(mcp, settings, registry)
     content_filtering.register(mcp, settings, registry)
     dynamic_dns.register(mcp, settings, registry)
     port_profiles.register(mcp, settings, registry)
     devices.register(mcp, settings, registry)
+    firmware.register(mcp, settings, registry)
     clients.register(mcp, settings, registry)
     dhcp.register(mcp, settings, registry)
     port_forwards.register(mcp, settings, registry)

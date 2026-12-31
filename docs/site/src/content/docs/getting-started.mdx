@@ -6,8 +6,7 @@ description: What mcp-unifi is, prerequisites, and the four install paths.
 
 This page retains upstream reference material. For this fork, follow [Hardened fork operations](/mcp-unifi/guides/hardening/). Build the checkout locally. No fork image or Registry entry has been published. Read-only, stdio, and verified TLS are the defaults; real writes need external operator grants.
 
-
-`mcp-unifi` is a [Model Context Protocol](https://modelcontextprotocol.io/) server that gives any MCP-aware client (Claude Desktop, Claude Code, Cursor, Cline, custom agents) a typed surface area over a self-hosted UniFi gateway. It speaks to the gateway over the local API key, runs entirely on your network, and does not require a Site Manager / cloud account.
+`mcp-unifi` is a [Model Context Protocol](https://modelcontextprotocol.io/) server that gives any MCP-aware client (Claude Desktop, Claude Code, Codex, Cursor, Cline, custom agents) typed tools for a self-hosted UniFi gateway. It speaks to the gateway over the local API key, runs entirely on your network, and does not require a Site Manager / cloud account.
 
 The server covers three UniFi apps:
 
@@ -15,11 +14,11 @@ The server covers three UniFi apps:
 - **Protect** (opt-in): cameras, motion events, smart detections, snapshots, recordings, recording mode, privacy mask, motion sensitivity, plus a `provision_camera` composite.
 - **Access** (opt-in): doors, credentials, visitors, badge events, hubs / readers.
 
-The full, always-current tool list is in the auto-generated [Tool Manifest](/mcp-unifi/tools/). Every destructive tool accepts `dry_run=True` to preview the change set without applying it. Every call lands in a JSONL audit log with secrets scrubbed. Every tool accepts an optional `controller` parameter so one server instance can manage multiple sites.
+The [Tool Manifest](/mcp-unifi/tools/) lists every tool and is generated from the code. Tools that change configuration accept `dry_run=True` to preview the change without applying it. Every tool call is written to a JSONL audit log with secrets scrubbed. An optional `controller` parameter lets one server manage several sites.
 
 ## Prerequisites
 
-- A UniFi OS gateway running UniFi Network 9.x or newer (UDM, UDM Pro, UDM SE, UCG-Fiber, UCG-Ultra, UDR, UDW, UniFi OS Server) reachable on your network. The server talks to the legacy controller API at `/proxy/network/api/s/<site>/...` and, for the Zone-Based Firewall, traffic rules and content filtering, the v2 API at `/proxy/network/v2/api/site/<site>/...`. Verified against a UCG-Fiber on UniFi OS 5.1.33 running UniFi Network 10.6.101 (2026-09-13). Firewall reads cover both the legacy rulesets (`list_firewall_rules`) and the Zone-Based Firewall (`list_firewall_policies`, `list_firewall_zones`), and `audit_open_ports` checks both, so a site that has migrated to zones is not reported as having no firewall. Firewall writes (`create_firewall_rule` and friends) still target the legacy `/rest/firewallrule` API and do not create zone policies.
+- A UniFi OS gateway running UniFi Network 9.x or newer, reachable on your network. See [Compatibility](/mcp-unifi/reference/compatibility/) for the consoles and versions it has been run on. If your console runs Network 11, read [UniFi Network 11](/mcp-unifi/guides/network-11/) first: every site there uses the Zone-Based Firewall.
 - A **local API key**: log into the gateway UI, go to **Settings → Control Plane → Integrations**, click **Create API Key**, give it a name, copy the key. The key never leaves your network.
 - For Protect tools: a UniFi Protect application running on the same gateway.
 
@@ -27,12 +26,12 @@ If you don't have hardware yet, every install path supports **`STUB_MODE=true`**
 
 ## Pick an install path
 
-Four supported install paths. Pick the one that matches how you run Claude:
+Four install paths, all from your reviewed checkout. Pick the one that matches how you run Claude:
 
 - **[Docker](/mcp-unifi/install/docker/)** — long-running container, Streamable HTTP transport on port 3714. Best for homelab setups with multiple clients (Claude Code + Claude Desktop + Cursor sharing one server).
-- **[Claude Desktop (.dxt)](/mcp-unifi/install/dxt/)** — one-click install. Stdio transport. The server starts on demand, no separate container to run.
-- **[Helm](/mcp-unifi/install/helm/)** — Kubernetes deployment. Streamable HTTP behind a Service / Ingress. Multi-controller via a Secret. Helm repo at `https://pete-builds.github.io/mcp-unifi/`.
-- **[uvx / pipx](/mcp-unifi/install/uvx/)** — quick one-off runs straight from the GitHub repo. Stdio transport. Good for trying things out without committing to a deploy shape.
+- **[Claude Desktop (.dxt)](/mcp-unifi/install/dxt/)**: a bundle you build on the computer that will run it. Stdio transport. For a plain config entry instead, see [Claude Desktop](/mcp-unifi/recipes/claude-desktop/).
+- **[Helm](/mcp-unifi/install/helm/)** — Kubernetes deployment. Streamable HTTP behind a Service / Ingress. Multi-controller via a Secret. Use the chart in this checkout.
+- **[uvx / pipx](/mcp-unifi/install/uvx/)** — quick runs from the checkout. Stdio transport, the default. Good for trying things out without committing to a deploy shape.
 
 ## Fastest path to a working tool call
 
@@ -45,10 +44,10 @@ docker run -d --rm -p 127.0.0.1:3714:3714 \
   -e MCP_HOST=0.0.0.0 \
   -e STUB_MODE=true \
   -e MCP_UNIFI_AUTH_TOKENS="$MCP_UNIFI_TOKEN" \
-  --name mcp-unifi mcp-unifi:0.25.0
+  --name mcp-unifi mcp-unifi:0.37.0
 
 claude mcp add --transport http --scope user unifi http://localhost:3714/mcp \
   --header "Authorization: Bearer $MCP_UNIFI_TOKEN"
 ```
 
-Then in Claude Code: *"list my UniFi devices"*. You'll get two stubbed devices back, no hardware required. See the [Claude Code recipe](/mcp-unifi/recipes/claude-code/) for the full walkthrough and the [Authentication guide](/mcp-unifi/guides/auth/) for the token model.
+Then in Claude Code: *"list my UniFi devices"*. You'll get three made-up devices back (a gateway, an access point and a switch), no hardware required. See the [Claude Code recipe](/mcp-unifi/recipes/claude-code/) for the full walkthrough and the [Authentication guide](/mcp-unifi/guides/auth/) for the token model.

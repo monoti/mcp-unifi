@@ -6,13 +6,13 @@ draft: false
 
 # `get_access_policy`
 
+**Risk tier:** `low` ([what the tiers mean](/mcp-unifi/guides/security/#risk-tiers))
+
 Fetch one access policy's full record by ID.
 
 Side effects: None (read-only).
 
-Same shape as one entry from ``list_access_policies``. Useful when
-auditing why a specific user can or cannot badge into a specific door
-at a specific time.
+Same shape as a ``list_access_policies`` entry.
 
 ## Example
 

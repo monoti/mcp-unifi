@@ -273,7 +273,7 @@ async def test_readonly_refusal_is_queryable_on_the_span(
 async def test_tool_exception_records_type_but_not_message(tracer: FakeTracer) -> None:
     """Exception messages are free-form and can echo caller input; drop them."""
 
-    @audited("exploding_probe", mutates=False)
+    @audited("exploding_probe", mutates=False, risk="low")
     async def exploding_probe() -> str:
         raise ValueError("secret-looking detail nobody should export")
 
@@ -285,6 +285,30 @@ async def test_tool_exception_records_type_but_not_message(tracer: FakeTracer) -
     assert span.attributes[telemetry.ATTR_ERROR_TYPE] == "ValueError"
     joined = " ".join(str(v) for v in span.attributes.values())
     assert "secret-looking detail" not in joined
+
+
+@pytest.mark.asyncio
+async def test_span_controller_matches_the_audit_record_after_annotation(
+    tracer: FakeTracer,
+) -> None:
+    """A tool that resolves its controller late must not leave two answers behind.
+
+    ``confirm_destructive_action`` takes only a token and names the queued
+    action's controller through ``annotate_audit``. The span opened earlier,
+    with the controller from kwargs, so the trace said ``default`` while the
+    audit record said ``office`` for the same call.
+    """
+    from mcp_unifi.modules._audit import annotate_audit
+
+    @audited("late_controller_probe", mutates=True, risk="medium")
+    async def late_controller_probe(token: str) -> str:
+        annotate_audit(controller="office")
+        return "{}"
+
+    await late_controller_probe(token="t")
+
+    span = tracer.only()
+    assert span.attributes[telemetry.ATTR_CONTROLLER] == "office"
 
 
 # ---------------------------------------------------------------------------
@@ -373,13 +397,13 @@ async def test_scope_denial_marks_span_and_success_is_isolated(tracer, monkeypat
     monkeypatch.setenv("MCP_UNIFI_STDIO_PRINCIPAL", "alice")
     authority = Authority(readonly=True, scopes={"alice": ["home"]}, grants=None, journal=None)
 
-    @audited("scope_span_probe", mutates=False)
+    @audited("scope_span_probe", mutates=False, risk="low")
     async def probe(controller="office"):
         try:
             authority.check_scope(controller)
         except UniFiError as exc:
             if handled:
-                return {"error": safe_error(exc)}
+                return {"error": safe_error(exc), "stub_mode": True}
             raise
         return {"success": True}
 

@@ -17,9 +17,11 @@ import httpx
 import pytest
 import respx
 from fastmcp import FastMCP
+from fastmcp.exceptions import ValidationError
 
 from mcp_unifi import backends
 from mcp_unifi.clients.stats_shape import (
+    GATEWAY_TYPES,
     shape_client_stats,
     shape_device_stats,
     shape_gateway_stats,
@@ -27,6 +29,7 @@ from mcp_unifi.clients.stats_shape import (
     shape_system_info,
 )
 from mcp_unifi.clients.stubs import StubState
+from mcp_unifi.modules.network import firmware
 from tests.network.conftest import BASE, _call
 
 # ---------------------------------------------------------------------------
@@ -121,13 +124,15 @@ async def test_get_client_sessions_limit(stub_server: FastMCP) -> None:
 
 
 async def test_get_client_sessions_invalid_hours(stub_server: FastMCP) -> None:
-    result = await _call(stub_server, "get_client_sessions", {"hours": 0})
-    assert "hours" in result["error"]
+    # Refused by the input schema before the tool body runs.
+    with pytest.raises(ValidationError, match="hours"):
+        await _call(stub_server, "get_client_sessions", {"hours": 0})
 
 
 async def test_get_client_sessions_invalid_limit(stub_server: FastMCP) -> None:
-    result = await _call(stub_server, "get_client_sessions", {"limit": 0})
-    assert "limit" in result["error"]
+    # Refused by the input schema before the tool body runs.
+    with pytest.raises(ValidationError, match="limit"):
+        await _call(stub_server, "get_client_sessions", {"limit": 0})
 
 
 async def test_get_anomalies_stub(stub_server: FastMCP) -> None:
@@ -405,3 +410,68 @@ async def test_get_gateway_stats_redacts_when_the_shaping_widens(
         assert result[key] == "[REDACTED]", f"{key} leaked from get_gateway_stats"
     assert "do-not-leak" not in json.dumps(result)
     assert result["model"] == "UCGFiber"
+
+
+# ---------------------------------------------------------------------------
+# MAC forms (D2): the stats tools lower-cased, but did not handle separators
+# ---------------------------------------------------------------------------
+
+
+async def test_stats_tools_accept_dash_separated_macs(stub_server: FastMCP) -> None:
+    device = await _call(stub_server, "get_device_stats", {"mac": "F4-E2-C6-00-00-02"})
+    assert device["type"] == "uap"
+    client = await _call(stub_server, "get_client_stats", {"mac": "AA-BB-CC-00-00-01"})
+    assert client["hostname"] == "petes-laptop"
+    sessions = await _call(
+        stub_server, "get_client_sessions", {"mac": "AA-BB-CC-00-00-01", "hours": 48}
+    )
+    assert [s["mac"] for s in sessions] == ["aa:bb:cc:00:00:01"]
+
+
+@respx.mock
+async def test_real_client_stats_and_sessions_accept_dash_separated_macs(
+    real_server: FastMCP,
+) -> None:
+    respx.get(f"{BASE}/stat/sta").mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"mac": "aa:bb:cc:00:00:01", "hostname": "phone"}]}
+        )
+    )
+    captured: dict[str, object] = {}
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"data": []})
+
+    respx.post(f"{BASE}/stat/session").mock(side_effect=capture)
+    result = await _call(real_server, "get_client_stats", {"mac": "AA-BB-CC-00-00-01"})
+    assert result["hostname"] == "phone"
+    await _call(real_server, "get_client_sessions", {"mac": "AA-BB-CC-00-00-01", "hours": 24})
+    assert captured["body"]["mac"] == "aa:bb:cc:00:00:01"
+
+
+@pytest.mark.parametrize("gateway_type", sorted(GATEWAY_TYPES))
+@respx.mock
+async def test_real_gateway_stats_know_every_gateway_type(
+    real_server: FastMCP, gateway_type: str
+) -> None:
+    """A UXG was answered with an empty record."""
+    device = {"_id": "g", "type": gateway_type, "mac": "aa:bb:cc:00:00:01", "name": "Edge"}
+    respx.get(f"{BASE}/stat/device").mock(
+        return_value=httpx.Response(200, json={"meta": {"rc": "ok"}, "data": [device]})
+    )
+    assert (await _call(real_server, "get_gateway_stats"))["name"] == "Edge"
+
+
+@pytest.mark.parametrize("gateway_type", sorted(GATEWAY_TYPES))
+async def test_stub_gateway_stats_know_every_gateway_type(
+    stub_server: FastMCP, stub_state: StubState, gateway_type: str
+) -> None:
+    gateway = next(d for d in stub_state.devices if d["type"] == "ugw")
+    gateway["type"] = gateway_type
+    assert (await _call(stub_server, "get_gateway_stats"))["name"] == gateway["name"]
+
+
+def test_the_firmware_plan_uses_the_same_gateway_types() -> None:
+    assert "uxg" in GATEWAY_TYPES
+    assert firmware.GATEWAY_TYPES is GATEWAY_TYPES

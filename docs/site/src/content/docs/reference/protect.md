@@ -24,9 +24,9 @@ When the env var is unset, only Network is loaded.
 
 ## Conventions
 
-Every tool accepts an optional `controller: str = "default"` parameter. Every destructive tool also accepts `dry_run: bool = False`.
+Every tool accepts an optional `controller: str = "default"` parameter. Every tool that changes a camera also accepts `dry_run: bool = False`.
 
-The Protect tool surface is intentionally narrow: no live RTSP, no two-way audio, no chime / message tools (yet). Phase 3 ships 11 primitives plus 1 composite to give the LLM a small, safe vocabulary.
+The Protect tool surface is intentionally narrow: no live RTSP, no two-way audio, no chime / message tools (yet).
 
 ## Read-only
 
@@ -39,9 +39,10 @@ The Protect tool surface is intentionally narrow: no live RTSP, no two-way audio
 | `get_snapshot` | read | — | Fetch a current JPEG snapshot from a camera, base64-encoded. Returns `{"camera_id", "format": "jpeg", "data": "<base64>", "size_bytes"}`. |
 | `get_event_thumbnail` | read | — | Fetch the JPEG thumbnail for a Protect event, base64-encoded. Same shape as `get_snapshot`. |
 | `list_recordings` | read | — | List Protect recordings for one camera over the last `hours_back` hours. One record per stored clip segment. |
+| `list_camera_firmware` | read | — | Report each camera's firmware, the latest firmware, and whether an update waits. Report only. Firmware state needs `protect_api: internal`. |
 | `list_doorbell_messages` | read | — | List the subset of cameras that are doorbells (`isDoorbell=True`). |
 
-## Write (destructive)
+## Write
 
 | Tool | Type | dry_run | Description |
 |---|---|---|---|
@@ -55,7 +56,7 @@ The Protect tool surface is intentionally narrow: no live RTSP, no two-way audio
 |---|---|---|---|
 | `provision_camera` | write | yes | Configure a camera end-to-end: recording mode + retention + motion sensitivity + privacy mask. Three-step apply with rollback. The response includes `partial` and `rolled_back` keys when a step fails. |
 
-`provision_camera` captures the camera's `recordingSettings` and `motionSettings` before mutating, then applies in order: recording → sensitivity → privacy. If step 2 or 3 fails, the prior steps are restored to the pre-call snapshot before the error returns.
+`provision_camera` changes only the settings you pass; a setting you leave out keeps the camera's current value, and at least one is required. It captures the camera's `recordingSettings`, `motionSettings` and `privacyMask` before mutating, then applies the steps you asked for in order: recording → sensitivity → privacy. A step fails when it raises an error or when the controller returns no camera record for it. The failing call stops the run, the steps that already applied are restored to the pre-call snapshot, and the error names the `failed_step`. `dry_run=True` reads the camera and shows the before and after value of each setting it would change.
 
 ## Stub mode
 

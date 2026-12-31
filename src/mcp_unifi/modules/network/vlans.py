@@ -13,6 +13,7 @@ from mcp_unifi.dispatcher import resolve_backend
 from mcp_unifi.modules._audit import audited
 from mcp_unifi.modules._params import (
     BoundedName,
+    VlanId,
 )
 from mcp_unifi.modules.network._common import (
     format_json,
@@ -22,7 +23,8 @@ from mcp_unifi.modules.network._common import (
 )
 from mcp_unifi.modules.network._pending import format_preview_envelope, get_pending_actions
 from mcp_unifi.modules.network._verify import verified_update
-from mcp_unifi.redaction import redact
+from mcp_unifi.redaction import marker_refusal, redact
+from mcp_unifi.untrusted import lookalike_key
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -77,26 +79,22 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     err = make_err(settings)
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_networks", mutates=False)
+    @audited("list_networks", mutates=False, risk="low")
     async def list_networks(controller: str = "default") -> str:
         """List every network/VLAN configured on the controller.
 
         Side effects: None (read-only).
 
-        Returns one record per network with ``_id``, ``name``, ``purpose``,
-        ``vlan``, ``vlan_enabled``, ``ip_subnet``, ``dhcpd_enabled``,
-        ``dhcpd_start``, ``dhcpd_stop``, and ``enabled``. Records also carry
-        their IPv6 state inline: ``ipv6_interface_type`` (``none``/``pd``/
-        ``static``), ``ipv6_ra_enabled`` (router advertisements), and
-        ``ipv6_client_address_assignment`` (``slaac``/``dhcpv6``). Use
-        ``set_lan_ipv6`` to change those, or ``get_wan_ipv6`` /
-        ``set_wan_ipv6`` for the WAN uplink's IPv6 config.
+        Returns per network ``_id``, ``name``, ``purpose``, ``vlan``,
+        ``vlan_enabled``, ``ip_subnet``, ``dhcpd_enabled``, ``dhcpd_start``,
+        ``dhcpd_stop``, ``enabled``, and IPv6 state: ``ipv6_interface_type``,
+        ``ipv6_ra_enabled``, ``ipv6_client_address_assignment`` (change with
+        ``set_lan_ipv6``).
 
         Example: list_networks(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -110,7 +108,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_network_details", mutates=False)
+    @audited("get_network_details", mutates=False, risk="low")
     async def get_network_details(
         network_id: str = "",
         name: BoundedName = "",
@@ -118,37 +116,19 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Show one network's full record, grouped into readable sections.
 
-        Side effects: None (read-only). This is the deep view that complements
-        ``list_networks`` (the summary). Use it to inspect a network's DHCP
-        scope, IPv6 configuration, and VPN fields before editing with
-        ``update_vlan`` / ``set_lan_ipv6``.
+        Side effects: None (read-only). Read it before ``update_vlan`` or
+        ``set_lan_ipv6``.
 
-        Resolve the network by ``network_id`` (preferred, from
-        ``list_networks``) or by ``name`` (case-insensitive; errors if the name
-        is ambiguous). Returns:
-
-        - ``network``: identity fields (``_id``, ``name``, ``purpose``,
-          ``vlan``, ``vlan_enabled``, ``ip_subnet``, ``enabled``,
-          ``networkgroup``).
-        - ``dhcp``: every ``dhcpd_*`` key (lease window, gateway/DNS toggles,
-          lease time, NTP/WINS) plus the IPv6 DHCP (``dhcpdv6_*``) keys.
-        - ``ipv6``: the LAN IPv6 view: ``ipv6_interface_type``,
-          ``ipv6_ra_enabled``, ``ipv6_client_address_assignment``,
-          ``ipv6_pd_start`` / ``ipv6_pd_stop`` (the delegated-prefix window),
-          and the RA tuning keys. Empty section on a network with no IPv6.
-        - ``vpn``: VPN-related keys (``vpn_type``, ``*_vpn_*``,
-          ``remote_vpn_*``) when the network is a VPN; empty otherwise.
-        - ``raw``: the complete unfiltered record, so nothing is hidden.
+        Returns ``network`` (identity), ``dhcp`` (every ``dhcpd_*`` and
+        ``dhcpdv6_*`` key), ``ipv6`` (interface type, RA, assignment, PD window),
+        ``vpn`` (empty unless a VPN network) and ``raw`` (the whole record).
 
         Example: get_network_details(name="Default")
 
         Args:
-            network_id: The ``_id`` from ``list_networks``. Wins over ``name``
-                when both are given.
-            name: Network display name (case-insensitive) as an alternative to
-                ``network_id``. Errors if more than one network matches.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            network_id: The ``_id`` from ``list_networks``; wins over ``name``.
+            name: Display name (case-insensitive); an ambiguous name is an error.
+            controller: Name of the UniFi controller to target.
         """
         if not network_id and not name:
             return err("get_network_details requires network_id or name")
@@ -168,10 +148,15 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             if target is None:
                 return err(f"network {network_id} not found")
         else:
+            # Both sides neutralised (ADR 0013): the agent reads names
+            # cleaned, so a record whose raw name differs only in hidden or
+            # control characters must count as a match, and two such records
+            # are ambiguous and refused below rather than one picked silently.
+            wanted = lookalike_key(name)
             matches = [
                 n
                 for n in networks
-                if isinstance(n, dict) and str(n.get("name", "")).lower() == name.strip().lower()
+                if isinstance(n, dict) and lookalike_key(str(n.get("name", ""))) == wanted
             ]
             if not matches:
                 return err(f"network named {name!r} not found")
@@ -212,10 +197,10 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         return format_json(redact({"controller": controller, **sections}))
 
     @mcp.tool(annotations=CREATE)
-    @audited("create_vlan", mutates=True)
+    @audited("create_vlan", mutates=True, risk="high")
     async def create_vlan(
         name: BoundedName,
-        vlan_id: int,
+        vlan_id: VlanId,
         subnet: str,
         dhcp_start: str = "",
         dhcp_stop: str = "",
@@ -225,32 +210,21 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Create a VLAN-tagged network on the controller.
 
-        Side effects:
-        - Adds a new network record with the given VLAN ID, IP subnet, and
-          DHCP scope. The first usable address (.1) becomes the gateway.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): adds a network with
+        the VLAN ID, subnet and DHCP scope; ``.1`` is the gateway.
 
         Example: create_vlan(name="iot", vlan_id=50, subnet="10.50.0.0/24")
 
         Args:
-            name: Network display name (e.g. ``"iot"``, ``"cameras"``).
+            name: Network display name (e.g. ``"iot"``).
             vlan_id: 802.1Q VLAN ID, 2-4094.
-            subnet: Subnet in either gateway-IP form (``"10.50.0.1/24"``,
-                what the UniFi controller stores) or network form
-                (``"10.50.0.0/24"``). Network form is auto-promoted to
-                gateway form before the POST so callers don't have to
-                remember which one UniFi wants. /24 only.
-            dhcp_start: First DHCP lease address. Empty = derived from
-                ``IOT_DHCP_START_OFFSET``.
-            dhcp_stop: Last DHCP lease address. Empty = derived from
-                ``IOT_DHCP_STOP_OFFSET``.
-            purpose: ``"corporate"`` for normal LANs, ``"guest"`` for
-                hotspot-style isolation.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            subnet: ``"10.50.0.1/24"`` or ``"10.50.0.0/24"`` (either form). /24
+                only.
+            dhcp_start: First DHCP lease address. Empty = derived.
+            dhcp_stop: Last DHCP lease address. Empty = derived.
+            purpose: ``"corporate"`` for normal LANs, ``"guest"`` for isolation.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         if not 2 <= vlan_id <= 4094:
             return err(f"vlan_id {vlan_id} out of range (2-4094)")
@@ -294,7 +268,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("update_vlan", mutates=True)
+    @audited("update_vlan", mutates=True, risk="critical")
     async def update_vlan(
         network_id: str,
         updates: dict[str, Any],
@@ -303,43 +277,44 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Patch fields on an existing VLAN/network record.
 
-        Side effects:
-        - Modifies the named network in place. Only fields supplied in
-          ``updates`` change; everything else is preserved.
-        - Changes to ``vlan`` or ``ip_subnet`` may disconnect clients on the
-          affected network. A change to ``ip_subnet`` that would leave the
-          existing ``dhcpd_start`` / ``dhcpd_stop`` outside the new subnet is
-          refused unless both are passed in the same update, because the
-          controller keeps the old pool and the network then hands out no
-          addresses.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews):
+        - Only the keys in ``updates`` change.
+        - Changing ``vlan`` or ``ip_subnet`` can disconnect clients. A new
+          ``ip_subnet`` that leaves the DHCP pool outside it is refused unless
+          ``dhcpd_start`` and ``dhcpd_stop`` come in the same update.
 
-        Verified write: after applying, the network is re-read from the
-        controller and the response carries a ``verification`` block listing
-        ``persisted_fields``, ``unchanged_fields`` (already correct before
-        the write), ``dropped_fields`` (silently discarded by the
-        controller), ``coerced_fields`` (stored with a different value or
-        type), and ``unverifiable_fields``. ``purpose`` is a known coercion
-        site: controllers running the zone-based firewall model may accept
-        ``purpose="guest"`` and store ``"corporate"``. A response with
-        ``verified: false`` and ``mutation_applied: true`` means the
-        controller accepted the write but did not store it exactly — that is
-        **not a rollback**, and the record may be in a mixed state.
+        Verified write: the record is re-read and the response carries a
+        ``verification`` block (``persisted_fields``, ``unchanged_fields``,
+        ``dropped_fields``, ``coerced_fields``, ``unverifiable_fields``).
+        ``verified: false`` with ``mutation_applied: true`` means the controller
+        accepted but did not store the change exactly: not a rollback, and the
+        record may be half changed. A zone-based controller may store ``purpose="guest"`` as
+        ``"corporate"``.
 
         Example: update_vlan(network_id="65f...", updates={"enabled": False})
 
         Args:
             network_id: The ``_id`` from ``list_networks``.
-            updates: Partial network record. Common keys: ``name``, ``vlan``,
+            updates: Partial network record: ``name``, ``vlan`` (1-4094),
                 ``ip_subnet``, ``dhcpd_start``, ``dhcpd_stop``, ``enabled``,
-                ``mdns_enabled`` (toggle the per-VLAN mDNS reflector
-                independently of network creation), ``purpose``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+                ``mdns_enabled``, ``purpose``.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
+        refusal = marker_refusal(updates)
+        if refusal:
+            return err(refusal)
+        # Same input handling as create_vlan: a network-form subnet
+        # (10.0.60.0/24) is promoted to the gateway form UniFi stores
+        # (10.0.60.1/24); update_vlan used to write the network form verbatim,
+        # which create_vlan never sends. A VLAN id outside 802.1Q's 1-4094 is
+        # refused. create_vlan's stricter 2-4094 is not applied here, because
+        # an existing network may legitimately sit on VLAN 1.
+        vlan = updates.get("vlan")
+        if isinstance(vlan, int) and not isinstance(vlan, bool) and not 1 <= vlan <= 4094:
+            return err(f"vlan {vlan} out of range (1-4094)")
+        if isinstance(updates.get("ip_subnet"), str):
+            updates = {**updates, "ip_subnet": normalize_ip_subnet(updates["ip_subnet"])}
         if "ip_subnet" in updates:
             try:
                 backend = resolve_backend(registry, controller)
@@ -394,36 +369,30 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # token: it is half of one destructive operation, and preview-then-confirm
     # is an interlock against mistakes, not an access control. Every ``delete_*``
     # tool is classified the same way, as is ``confirm_destructive_action``.
-    @audited("delete_vlan", mutates=True)
+    @audited("delete_vlan", mutates=True, risk="critical")
     async def delete_vlan(
         network_id: str,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
-        """Preview deletion of a VLAN/network.
+        """Delete a VLAN/network, after the person approves or a token is confirmed.
 
-        v0.7.0: this tool no longer deletes on its own. It returns a preview
-        envelope with a ``token``; call ``confirm_destructive_action(token)``
-        to commit the delete. Tokens expire after 5 minutes.
+        Approval: by default (``MCP_UNIFI_APPROVAL=token``) it deletes nothing
+        and returns a preview ``token`` for ``confirm_destructive_action``
+        (expires in 5 minutes). With ``MCP_UNIFI_APPROVAL=elicit`` the server
+        asks the person and deletes in this call only once they approve.
+        ``dry_run=True`` returns ``would_delete`` with no token.
 
-        Side effects:
-        - None until ``confirm_destructive_action`` runs against the token.
-        - On confirm: removes the network record. Any WLANs, firewall rules,
-          or DHCP reservations still referencing it must be detached first
-          or the controller will reject the request. Clients on this VLAN
-          lose connectivity.
-        - ``dry_run=True`` returns the legacy ``would_delete`` envelope with
-          no token — purely informational, no commit step possible.
+        When run: clients on the network lose connectivity. The controller
+        refuses while WLANs, firewall rules or DHCP reservations still reference
+        it; detach them first.
 
         Example: delete_vlan(network_id="65f...")
 
         Args:
             network_id: The ``_id`` from ``list_networks``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: ``True`` skips token generation and returns the legacy
-                ``{"dry_run": true, ...}`` envelope. ``False`` (default)
-                generates a preview token that must be confirmed.
+            controller: Name of the UniFi controller to target.
+            dry_run: True returns ``would_delete`` only, with no token.
         """
         if dry_run:
             return format_json(

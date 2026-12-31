@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-unifi"
-version = "0.25.0"
+version = "0.37.0"
 description = "MCP server for self-hosted UniFi gateway management."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -21,13 +21,13 @@ classifiers = [
     "Topic :: System :: Networking",
 ]
 dependencies = [
-    "fastmcp==4.0.11",
-    "httpx==0.28.1",
-    "uvicorn==0.54.0",
+    "fastmcp==4.2.10",
+    "httpx==0.29.0",
+    "uvicorn==0.58.0",
     "python-dotenv==1.2.4",
-    "pydantic==2.13.5",
-    "pydantic-settings==2.15.0",
-    "pyyaml==6.0.3",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "pyyaml==6.0.5",
 ]
 
 [project.optional-dependencies]
@@ -40,26 +40,28 @@ dependencies = [
 # nothing locks this extra, so an exact pin here would rot with no drift check
 # to catch it. The floor is the version this was developed against.
 otel = [
-    "opentelemetry-api>=1.44.0,<2",
-    "opentelemetry-sdk>=1.45.0,<2",
-    "opentelemetry-exporter-otlp-proto-http>=1.45.0,<2",
+    "opentelemetry-api>=1.46.2,<2",
+    "opentelemetry-sdk>=1.45.2,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1,<2",
 ]
 dev = [
-    "pytest==9.1.1",
-    "pytest-asyncio==1.4.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
     "respx==0.23.1",
-    "ruff==0.16.10",
-    "mypy==2.4.0",
-    "types-PyYAML==6.0.12.20260815",
-    "hypothesis==6.168.4",
+    "ruff==0.17.8",
+    "mypy==2.5.0",
+    "types-PyYAML==6.0.12.20261226",
+    "hypothesis==6.177.1",
 ]
 
 [project.scripts]
 mcp-unifi = "mcp_unifi.server:main"
 mcp-unifi-healthcheck = "mcp_unifi.healthcheck:main"
 mcp-unifi-replay = "mcp_unifi.cli.replay:main"
+mcp-unifi-audit-verify = "mcp_unifi.cli.audit_verify:main"
 mcp-unifi-pin-cert = "mcp_unifi.cli.pin_cert:main"
+mcp-unifi-check = "mcp_unifi.cli.check:main"
 mcp-unifi-journal = "mcp_unifi.cli.journal:main"
 mcp-unifi-approve = "mcp_unifi.cli.approve:main"
 
@@ -91,6 +93,9 @@ addopts = [
 ]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+markers = [
+    "grant_boundary: the test is about the operator-grant boundary, so respx does not bypass it",
+]
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.coverage.run]

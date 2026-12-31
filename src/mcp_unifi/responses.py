@@ -1,27 +1,42 @@
-"""Adaptive tool responses: compact text for the model, full data alongside it.
+"""Adaptive tool responses: the data always in the text block, parsed alongside it.
 
-THE COST THIS EXISTS TO CUT
----------------------------
-Every tool in this server returns an indented JSON string. That string is the
-*entire* payload the model sees, and for a list tool it can run to thousands
-of tokens of ``{`` and whitespace before a single fact appears. With a large
-tool surface registered, the responses dominate context long before the tool
-definitions do.
+WHAT A CLIENT GETS
+------------------
+Every tool in this server returns a minified JSON string (see
+:func:`dumps_minified`). MCP revision
+``2025-06-18`` added ``structuredContent`` to ``CallToolResult``: a place to
+put the same data as a parsed object. For a client that negotiated that
+revision this middleware sends:
 
-MCP revision ``2025-06-18`` added ``structuredContent`` to
-``CallToolResult``: a place to put machine-readable data that is *not* the
-text block. Clients that negotiated that revision read the structured field
-and can render or query it without the model paying for the JSON. So on those
-clients this middleware sends:
+* ``content``: the full JSON text, exactly as the tool returned it.
+* ``structuredContent``: the same payload, parsed, so a host that renders or
+  queries structured data does not have to re-parse a string.
 
-* ``content`` — a bounded, human-readable summary (a couple of hundred
-  characters, capped hard at :data:`MAX_COMPACT_TEXT_CHARS`).
-* ``structuredContent`` — the complete parsed object, losing nothing.
+That is the shape the MCP specification asks for: a tool that returns
+structured content should also return the serialized JSON in a text block,
+because a host is free to hand the model only the text. Claude Desktop and
+most bridged or proxied setups do exactly that.
 
 Clients that negotiated an older revision, or that cannot be identified, get
-exactly what they got before: the full JSON as text. That is the compatibility
-guarantee, and it is why the negotiation is a floor check rather than a
-feature flag — an unknown client is treated as an old client.
+the tool's result untouched.
+
+COMPACT MODE (OPT-IN)
+---------------------
+A list tool's JSON can run to thousands of tokens. A host that feeds
+``structuredContent`` to the model pays for the payload twice when the text
+block carries it too. For those deployments ``MCP_UNIFI_COMPACT_RESPONSES=true``
+replaces the text block with a bounded summary (capped hard at
+:data:`MAX_COMPACT_TEXT_CHARS`) and leaves the data in ``structuredContent``
+only.
+
+Compact mode was the default from 0.19.0 until issue #226: on a host that
+shows the model only the text block, every read tool answered "returned 10
+record(s). Full result is in structuredContent." and nothing else. The
+negotiated revision says what the client *library* can parse; it says nothing
+about what the *host* shows the model, and no handshake field does. Guessing
+wrong in one direction costs tokens, in the other it loses the data, so the
+default is the one that cannot lose data and the saving is the operator's
+choice.
 
 WHY MIDDLEWARE AND NOT A RETURN-TYPE CHANGE
 -------------------------------------------
@@ -31,14 +46,45 @@ tool manifest, to express one transport concern. The same reasoning that put
 per-client scoping in :mod:`mcp_unifi.scoping` applies here: the tools keep
 returning JSON strings, and the boundary decides how to frame them.
 
-WHAT IS DELIBERATELY NOT SUMMARIZED
------------------------------------
-The summary never invents facts. It reports the envelope's own shape — did it
-error, does it need confirmation, how many records, what did verification say
-— and nothing that requires interpreting domain data. If the envelope carries
-a ``verification`` block that failed, that goes in the summary verbatim,
-because a silently-failed write is exactly the thing a caller must not miss
-while skimming.
+THE ERROR CONTRACT
+------------------
+Every tool reports a failure the same way: it returns the error envelope
+``{"error": "<message>", "stub_mode": <bool>, ...}`` as its JSON text, and does
+not raise. The read-only write gate and per-client scoping refuse a call with
+that same envelope. Until this middleware set it, the MCP result for all of
+those said ``isError: false``, so a client that keyed on ``isError`` read a
+failed write as a success.
+
+:func:`is_error_envelope` recognises the envelope and
+:meth:`AdaptiveResponseMiddleware.on_call_tool` sets ``isError: true`` on the
+result. That is the one place the flag is set, for every client era and in
+every response mode, so no tool and no refusal site has to remember it. On an
+error the text block is always the envelope JSON (compact mode does not
+summarise it), because the error text is the one thing a caller must be able to
+read wherever it looks.
+
+Recognising the envelope needs both keys at the top level: a non-empty string
+``error`` and a boolean ``stub_mode``. Every producer (``make_err``, the
+composite and restore failure paths, ``update_clients``, both refusal gates)
+writes both. A successful payload that only *contains* an ``error`` key, inside
+a per-item result or a probe record, or under a different name such as
+``firewall_policies_error``, is not an envelope and is never flagged; nor is a
+raw controller record that happens to carry a top-level ``error`` field,
+because no controller record carries ``stub_mode``.
+
+Failures this server does not author keep FastMCP's own shape: an argument
+that fails schema validation, an unknown tool name on an unscoped server, or an
+unexpected exception inside a tool come back as plain text with
+``isError: true``.
+
+WHAT THE COMPACT SUMMARY DELIBERATELY DOES NOT SAY
+--------------------------------------------------
+The summary never invents facts. It reports the envelope's own shape (did it
+error, does it need confirmation, how many records, what did verification
+say) and nothing that requires interpreting domain data. If the envelope
+carries a ``verification`` block that failed, that goes in the summary
+verbatim, because a silently-failed write is exactly the thing a caller must
+not miss while skimming.
 """
 
 from __future__ import annotations
@@ -53,7 +99,7 @@ from fastmcp.server.middleware.middleware import (
     Middleware,
     MiddlewareContext,
 )
-from fastmcp.tools import Tool, ToolResult
+from fastmcp.tools import InputRequiredToolResult, Tool, ToolResult
 from mcp import types as mt
 
 logger = logging.getLogger("mcp_unifi.responses")
@@ -69,6 +115,48 @@ MAX_COMPACT_TEXT_CHARS = 2000
 
 #: Envelope keys holding a record count, in the order they are preferred.
 _COUNT_KEYS = ("count", "returned_count", "total_count")
+
+#: ``json.dumps`` separators with no whitespace. Every byte of a tool's text
+#: block is paid for in the caller's context window, and indentation alone
+#: was roughly a third of a typical list response.
+MINIFIED_SEPARATORS = (",", ":")
+
+
+def dumps_minified(data: object) -> str:
+    """Serialise ``data`` as JSON with no indentation and no padding.
+
+    The one JSON writer for tool text: every tool response
+    (:func:`mcp_unifi.modules.network._common.dump_json`), the preview
+    envelope and the gate refusals go through it. It changes layout only:
+    ``json.loads`` of its output equals ``json.loads`` of the indented form,
+    so ``structuredContent`` (parsed from this text) and the
+    ``backup_config`` to ``restore_config`` round trip are unchanged.
+    ``ensure_ascii`` stays on, so no raw bidi or invisible character can
+    appear in the text block (ADR 0013 relies on that for the backup).
+    """
+    result: str = json.dumps(data, separators=MINIFIED_SEPARATORS, default=str)
+    return result
+
+
+def is_error_envelope(payload: Any) -> bool:
+    """True when ``payload`` is this server's tool error envelope.
+
+    The envelope is a JSON object with a non-empty string ``error`` and a
+    boolean ``stub_mode`` at the top level, the shape
+    :func:`mcp_unifi.modules.network._common.make_err` builds. Extra keys
+    (``partial``, ``rolled_back``, ``controller``) are allowed: the composite
+    failure paths add them. Both keys are required so that a success payload
+    with an ``error`` field of its own is never misread as a failure. See the
+    module docstring, "The error contract".
+    """
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    return (
+        isinstance(error, str)
+        and bool(error.strip())
+        and isinstance(payload.get("stub_mode"), bool)
+    )
 
 
 def supports_structured_content(protocol_version: str | None) -> bool:
@@ -182,6 +270,15 @@ def _structured_payload(result: ToolResult) -> Any | None:
     structured = result.structured_content
     if structured is not None and not _is_autowrapped_string(structured):
         return None
+    return _text_payload(result)
+
+
+def _text_payload(result: ToolResult) -> Any | None:
+    """Parse a single-text-block result as JSON, or return ``None``.
+
+    The tool's own text is what the error check reads, whatever
+    ``structured_content`` FastMCP synthesised beside it.
+    """
     blocks = result.content
     if not isinstance(blocks, list) or len(blocks) != 1:
         return None
@@ -195,16 +292,23 @@ def _structured_payload(result: ToolResult) -> Any | None:
 
 
 class AdaptiveResponseMiddleware(Middleware):
-    """Send a compact summary plus full ``structuredContent`` to new clients.
+    """Add parsed ``structuredContent`` to the full JSON text for new clients.
 
     Args:
-        force_full_text: When ``True``, every client gets the legacy
-            full-JSON-as-text response regardless of what it negotiated.
-            The operator escape hatch for a client that advertises
-            ``2025-06-18`` but does not actually read ``structuredContent``.
+        compact: When ``True``, a client that negotiated ``2025-06-18`` or
+            later gets a bounded summary as the text block and the data in
+            ``structuredContent`` only. Off by default: a host that shows the
+            model only the text block would see a record count and no
+            records (issue #226).
+        force_full_text: When ``True``, every client gets the tool's content
+            exactly as the tool returned it, with no ``structuredContent``
+            substitution and the synthesised output schema left in place.
+            Wins over ``compact``. An error envelope still gets
+            ``isError: true``: the error contract holds in every mode.
     """
 
-    def __init__(self, *, force_full_text: bool = False) -> None:
+    def __init__(self, *, compact: bool = False, force_full_text: bool = False) -> None:
+        self._compact = compact
         self._force_full_text = force_full_text
 
     async def on_list_tools(
@@ -239,6 +343,12 @@ class AdaptiveResponseMiddleware(Middleware):
         call_next: CallNext[mt.CallToolRequestParams, ToolResult],
     ) -> ToolResult:
         result = await call_next(context)
+        failed = is_error_envelope(_text_payload(result))
+        if failed:
+            # The error contract: the one place isError is set for a tool
+            # failure or a refusal. Before the era and mode checks below, so
+            # it holds for every client and in every response mode.
+            result = result.model_copy(update={"is_error": True})
         if self._force_full_text:
             return result
         if not supports_structured_content(_negotiated_revision(context)):
@@ -248,13 +358,58 @@ class AdaptiveResponseMiddleware(Middleware):
         if payload is None:
             return result
 
-        summary = compact_content_text(payload, tool_name=context.message.name)
         # structuredContent must be a JSON object per the MCP schema, so a
         # list payload is wrapped rather than sent bare.
         structured = payload if isinstance(payload, dict) else {"result": payload}
+        # The text block is the only channel every host is guaranteed to show
+        # the model, so by default it keeps the tool's own JSON, byte for byte.
+        # An error keeps it in compact mode too: the envelope is the answer.
+        content: list[mt.ContentBlock] = result.content
+        if self._compact and not failed:
+            summary = compact_content_text(payload, tool_name=context.message.name)
+            content = [mt.TextContent(type="text", text=summary)]
         return ToolResult(
-            content=[mt.TextContent(type="text", text=summary)],
+            content=content,
             structured_content=structured,
+            meta=result.meta,
+            is_error=result.is_error,
+        )
+
+
+class SimulatedDataNoticeMiddleware(Middleware):
+    """Append one plain-text line to every tool result saying the data is simulated.
+
+    Installed only when a real gateway is configured but stub mode is on
+    (``Settings.stub_mode_hides_gateway``). The tool's own blocks are left
+    exactly as they were, JSON first, so nothing that parses ``content[0]``
+    or ``structuredContent`` changes; the notice is an extra text block after
+    them. A separate block rather than a JSON field because several tools
+    return a bare list, which has nowhere to put a field without changing its
+    shape. Hosts that show the model the text blocks show it this one too, so
+    the model can tell the person that the devices are made up.
+
+    Registered outermost, after the response shaper has framed the result:
+    the shaper only rewrites single-block results, and must not see this one.
+    """
+
+    def __init__(self, notice: str) -> None:
+        self._notice = notice
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        result = await call_next(context)
+        if isinstance(result, InputRequiredToolResult):
+            # Rebuilding it as a ToolResult would turn the approval question
+            # into an empty tool result. ADR 0014.
+            return result
+        return ToolResult(
+            content=[*result.content, mt.TextContent(type="text", text=self._notice)],
+            structured_content=result.structured_content,
+            meta=result.meta,
+            is_error=result.is_error,
         )
 
 
@@ -282,8 +437,12 @@ def _negotiated_revision(context: MiddlewareContext[Any]) -> str | None:
 
 __all__ = [
     "MAX_COMPACT_TEXT_CHARS",
+    "MINIFIED_SEPARATORS",
     "STRUCTURED_CONTENT_REVISION",
     "AdaptiveResponseMiddleware",
+    "SimulatedDataNoticeMiddleware",
     "compact_content_text",
+    "dumps_minified",
+    "is_error_envelope",
     "supports_structured_content",
 ]

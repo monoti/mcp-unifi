@@ -270,7 +270,7 @@ def test_explicit_duplicates_in_caller_list_rejected() -> None:
 
 
 def test_safe_repr_never_leaks_api_key() -> None:
-    """`safe_repr()` must include `api_key_set` but never the value, and
+    """`safe_repr()` must include `key_set` but never the value, and
     the literal string 'api_key' (the value field) must not appear in the
     serialized output.
     """
@@ -279,14 +279,14 @@ def test_safe_repr_never_leaks_api_key() -> None:
     serialized = str(repr_dict)
     # The secret value must not appear anywhere.
     assert "super-secret-key" not in serialized
-    # `api_key_set` IS present per controller; bare `api_key` (the value
+    # `key_set` IS present per controller; bare `api_key` (the value
     # key) is NOT.
-    assert "api_key_set" in serialized
+    assert "key_set" in serialized
     assert "'api_key'" not in serialized
     assert '"api_key"' not in serialized
     controllers = repr_dict["controllers"]
     assert isinstance(controllers, list)
-    assert controllers[0]["api_key_set"] is True  # type: ignore[index]
+    assert controllers[0]["key_set"] is True  # type: ignore[index]
     assert "api_key" not in controllers[0]  # type: ignore[operator]
 
 
@@ -429,7 +429,8 @@ def test_default_controller_must_name_a_configured_controller() -> None:
         )
 
 
-def test_secure_transport_and_write_defaults():
+def test_secure_transport_and_write_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MCP_UNIFI_READONLY")
     settings = Settings()
     assert settings.readonly is True
     assert settings.mcp_transport == "stdio"

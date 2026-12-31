@@ -29,6 +29,9 @@ from mcp_unifi.clients.errors import safe_error
 from mcp_unifi.clients.unifi import UniFiError
 from mcp_unifi.dispatcher import resolve_backend
 from mcp_unifi.modules._audit import audited
+from mcp_unifi.modules._params import (
+    ThreatMode,
+)
 from mcp_unifi.modules.network._common import format_json, make_err
 
 if TYPE_CHECKING:
@@ -70,25 +73,20 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     err = make_err(settings)
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_threat_management", mutates=False)
+    @audited("get_threat_management", mutates=False, risk="low")
     async def get_threat_management(controller: str = "default") -> str:
         """Return current Threat Management (IDS/IPS) configuration.
 
         Side effects: None (read-only).
 
-        Reads the controller's ``ips`` setting record and projects it to the
-        operator view: ``enabled`` (true when mode is ``ids`` or ``ips``),
-        ``mode`` (one of ``off`` / ``ids`` / ``ips``),
-        ``enabled_signature_categories`` (the IDS/IPS Emerging Threats rule
-        groups that are turned on), ``enabled_networks`` (network IDs the
-        engine inspects), plus the adjacent booleans for endpoint scanning,
-        ad blocking, DNS filtering, and honeypot.
+        Returns ``enabled``, ``mode`` (``off``, ``ids``, ``ips``),
+        ``enabled_signature_categories``, ``enabled_networks``, and the endpoint
+        scanning, ad blocking, DNS filtering and honeypot toggles.
 
         Example: get_threat_management(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -99,64 +97,82 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         return format_json(_project_get(record))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("set_threat_management", mutates=True)
+    @audited("set_threat_management", mutates=True, risk="high")
     async def set_threat_management(
         enabled: bool,
-        mode: str = "ids",
+        mode: ThreatMode = "",
         signature_categories: list[str] | None = None,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
         """Update Threat Management (IDS/IPS) configuration.
 
-        Side effects:
-        - Patches the controller's ``ips`` setting record. When
-          ``enabled=False`` the mode is forced to ``off``; the controller
-          then disables packet inspection on every network. When
-          ``enabled=True``, ``mode`` selects detection-only (``ids``) or
-          inline blocking (``ips``).
-        - Untouched fields (signature categories, network bindings, ad
-          blocking, DNS filtering) are preserved by the controller's merge
-          semantics. Supplying ``signature_categories`` replaces the active
-          list wholesale; ``None`` leaves it unchanged.
-        - Mutates controller state. Use dry_run=True to preview the change.
+        Mutates controller state (``dry_run=True`` previews the current and
+        resulting mode and categories):
+        - ``enabled=False`` sets mode ``off``: no inspection on any network.
+        - ``enabled=True`` with ``mode`` picks ``ids`` (detect) or ``ips``
+          (block). Without ``mode`` the current mode is kept (never IPS down to
+          IDS); a site that was off comes on as ``ids``.
+        - ``signature_categories`` REPLACES the active list; other settings are
+          kept.
 
         Example: set_threat_management(enabled=True, mode="ips")
 
         Args:
-            enabled: ``True`` activates inspection; ``False`` sets ``mode=off``
-                and overrides any ``mode`` argument.
-            mode: When ``enabled=True``, one of ``"ids"`` (detection-only,
-                default) or ``"ips"`` (inline blocking). Ignored when
-                ``enabled=False``.
-            signature_categories: Optional replacement list of UniFi
-                signature-category strings (e.g. ``["emerging-malware",
-                "tor", "dshield"]``). Pass ``None`` to leave the active
-                categories untouched.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted patch envelope.
+            enabled: ``True`` activates inspection; ``False`` sets ``mode=off``.
+            mode: ``"ids"`` or ``"ips"`` when enabled. Empty keeps the current
+                mode.
+            signature_categories: Full replacement category list (e.g.
+                ``["emerging-malware", "tor"]``). ``None`` leaves it.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
-        if not enabled:
-            effective_mode = "off"
-        elif mode in _ALLOWED_MODES and mode != "off":
-            effective_mode = mode
-        else:
+        if enabled and mode and (mode not in _ALLOWED_MODES or mode == "off"):
             return err(
                 f"mode {mode!r} not allowed; expected one of {sorted(_ALLOWED_MODES - {'off'})}"
             )
+
+        current: dict[str, Any] | None = None
+        if dry_run or (enabled and not mode):
+            try:
+                backend = resolve_backend(registry, controller)
+                current = await backend.get_setting("ips")
+            except UniFiError as exc:
+                logger.exception("set_threat_management lookup failed")
+                return err(safe_error(exc))
+
+        if not enabled:
+            effective_mode = "off"
+        elif mode:
+            effective_mode = mode
+        else:
+            # No mode asked for: keep the one the site runs. Defaulting to
+            # "ids" here silently downgraded an IPS site whenever an agent
+            # only meant to change the categories.
+            current_mode = str((current or {}).get("ips_mode", "off"))
+            effective_mode = current_mode if current_mode in {"ids", "ips"} else "ids"
 
         patch: dict[str, Any] = {"ips_mode": effective_mode}
         if signature_categories is not None:
             patch["enabled_categories"] = list(signature_categories)
 
         if dry_run:
+            before = _project_get(current or {})
             return format_json(
                 {
                     "dry_run": True,
                     "controller": controller,
                     "would_patch": {"setting_key": "ips", "patch": patch},
+                    "before": {
+                        "mode": before["mode"],
+                        "enabled_signature_categories": before["enabled_signature_categories"],
+                    },
+                    "after": {
+                        "mode": effective_mode,
+                        "enabled_signature_categories": patch.get(
+                            "enabled_categories", before["enabled_signature_categories"]
+                        ),
+                    },
                     "summary": (
                         f"Would set Threat Management mode={effective_mode}"
                         + (

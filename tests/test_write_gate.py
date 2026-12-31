@@ -188,13 +188,13 @@ def test_conflicting_classification_is_rejected() -> None:
     """One tool name cannot carry two answers."""
     from mcp_unifi.modules._audit import ToolClassificationConflictError
 
-    @audited("write_gate_conflict_probe", mutates=False)
+    @audited("write_gate_conflict_probe", mutates=False, risk="low")
     async def probe() -> str:
         return "{}"
 
     with pytest.raises(ToolClassificationConflictError):
 
-        @audited("write_gate_conflict_probe", mutates=True)
+        @audited("write_gate_conflict_probe", mutates=True, risk="medium")
         async def probe_again() -> str:
             return "{}"
 
@@ -325,7 +325,9 @@ async def test_readonly_refusal_reaches_a_negotiated_client(stub_state: StubStat
         result = await client.call_tool(
             "create_vlan",
             {"name": "Nope", "vlan_id": 88, "subnet": "10.0.88.0/24"},
+            raise_on_error=False,
         )
+        assert result.is_error is True
         assert "read-only mode" in result.structured_content["error"]
         assert not any(n.get("name") == "Nope" for n in stub_state.networks)
 
@@ -402,7 +404,7 @@ async def test_refused_call_writes_an_audit_event(
     assert ev["denied_by"] == DENIED_BY_READONLY
     assert ev["success"] is False
     assert ev["result"] is None
-    assert "readonly policy" in (ev["error"] or "")
+    assert "read-only mode" in (ev["error"] or "")
     assert ev["ts"].endswith("Z")
     assert "client_id" in ev  # None on stdio, but the field must be present
 

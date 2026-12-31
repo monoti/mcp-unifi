@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -26,24 +27,43 @@ if TYPE_CHECKING:
 logger = logging.getLogger("mcp_unifi.network.port_forwards")
 
 
+def _port_spec_error(field: str, value: str) -> str | None:
+    """Explain why ``value`` is not a port spec, or return ``None``.
+
+    Accepts a single port (``"443"``), a range (``"8000-8010"``) and a comma
+    list of either. Each port must be 1-65535 and a range must not run
+    backwards. Anything else (``"0"``, ``"70000"``, ``"http"``) can only be
+    refused by the controller after the fact, or not at all.
+    """
+    for part in str(value).split(","):
+        bounds = part.strip().split("-")
+        if len(bounds) > 2 or not all(b.strip().isdigit() for b in bounds):
+            return f"{field} {value!r} is not a port, a range like 8000-8010, or a list of those"
+        numbers = [int(b) for b in bounds]
+        if not all(1 <= n <= 65535 for n in numbers):
+            return f"{field} {value!r} is outside 1-65535"
+        if numbers[0] > numbers[-1]:
+            return f"{field} {value!r} is a range that runs backwards"
+    return None
+
+
 def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> None:
     err = make_err(settings)
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_port_forwards", mutates=False)
+    @audited("list_port_forwards", mutates=False, risk="low")
     async def list_port_forwards(controller: str = "default") -> str:
         """List every port-forward (DNAT) rule on the controller.
 
         Side effects: None (read-only).
 
-        Returns one record per forward with ``_id``, ``name``, ``enabled``,
-        ``proto``, ``src``, ``fwd``, ``fwd_port``, and ``dst_port``.
+        Returns per forward ``_id``, ``name``, ``enabled``, ``proto``, ``src``,
+        ``fwd``, ``fwd_port`` and ``dst_port``.
 
         Example: list_port_forwards(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -53,7 +73,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=CREATE)
-    @audited("create_port_forward", mutates=True)
+    @audited("create_port_forward", mutates=True, risk="high")
     async def create_port_forward(
         name: BoundedName,
         fwd: str,
@@ -68,31 +88,32 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Create a port-forward (DNAT) rule on the WAN.
 
-        Side effects:
-        - Adds a NAT rule that exposes the internal host ``fwd:fwd_port`` to
-          the WAN on ``dst_port``. The service is reachable from the public
-          internet (subject to ``src`` restriction).
-        - Takes effect immediately on the next inbound packet.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): exposes the internal
+        ``fwd:fwd_port`` to the public internet on ``dst_port`` (limited by
+        ``src``), from the next inbound packet.
 
         Example: create_port_forward(name="plex", fwd="10.50.0.10", fwd_port="32400", dst_port="32400", proto="tcp")
 
         Args:
             name: Display name for the rule.
-            fwd: Internal IP to forward to (e.g. ``"10.50.0.10"``).
-            fwd_port: Internal port (string; UniFi accepts ranges like
-                ``"8000-8010"``).
-            dst_port: External / WAN port to listen on.
+            fwd: Internal IP to forward to.
+            fwd_port: Internal port or range (``"8000-8010"``), each 1-65535.
+            dst_port: WAN port or range to listen on.
             proto: ``"tcp"``, ``"udp"``, or ``"tcp_udp"``.
-            src: Source restriction. ``"any"`` (default) or a CIDR.
+            src: Source restriction: ``"any"`` (default) or a CIDR.
             enabled: ``True`` enables the rule immediately.
             log: ``True`` logs forwarded packets.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
+        try:
+            ipaddress.ip_address(fwd.strip())
+        except ValueError:
+            return err(f"fwd {fwd!r} is not an IP address")
+        for field, value in (("fwd_port", fwd_port), ("dst_port", dst_port)):
+            problem = _port_spec_error(field, value)
+            if problem:
+                return err(problem)
         payload: dict[str, Any] = {
             "name": name,
             "fwd": fwd,
@@ -120,7 +141,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("update_port_forward", mutates=True)
+    @audited("update_port_forward", mutates=True, risk="high")
     async def update_port_forward(
         forward_id: str,
         updates: dict[str, Any],
@@ -129,49 +150,43 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Patch fields on an existing port-forward rule.
 
-        Side effects:
-        - Modifies the named forward in place. Only fields supplied in
-          ``updates`` change.
-        - Takes effect immediately on the next inbound packet.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): only the keys in
+        ``updates`` change, from the next inbound packet.
 
-        Verified write: after applying, the rule is re-read from the
-        controller and the response carries a ``verification`` block listing
-        ``persisted_fields``, ``unchanged_fields`` (already correct before
-        the write), ``dropped_fields`` (silently discarded by the
-        controller), ``coerced_fields`` (stored with a different value or
-        type), and ``unverifiable_fields``. ``fwd_ip`` is a known drop site
-        on some firmware. A response with ``verified: false`` and
-        ``mutation_applied: true`` means the controller accepted the write
-        but did not store it exactly — that is **not a rollback**, and the
-        rule may be in a mixed state. Re-check before assuming a port is
-        closed.
+        Verified write: the rule is re-read and the response carries a
+        ``verification`` block (``persisted_fields``, ``unchanged_fields``,
+        ``dropped_fields``, ``coerced_fields``, ``unverifiable_fields``).
+        ``verified: false`` with ``mutation_applied: true`` means the controller
+        accepted but did not store the change exactly: not a rollback, and the
+        rule may be half changed. Re-check before assuming a port is closed.
 
         Example: update_port_forward(forward_id="65f...", updates={"enabled": False})
 
         Args:
             forward_id: The ``_id`` from ``list_port_forwards``.
-            updates: Partial record. Common keys: ``enabled``, ``fwd_port``,
-                ``dst_port``, ``proto``, ``src``, ``fwd``, ``name``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            updates: Partial record: ``enabled``, ``fwd_port``, ``dst_port``,
+                ``proto``, ``src``, ``fwd``, ``name``.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
-        if dry_run:
-            return format_json(
-                {
-                    "dry_run": True,
-                    "controller": controller,
-                    "would_update": {"forward_id": forward_id, "patch": updates},
-                    "summary": (
-                        f"Would update port forward {forward_id} ({len(updates)} field(s))"
-                    ),
-                }
-            )
         try:
             backend = resolve_backend(registry, controller)
+            if dry_run:
+                # Resolve the target so a dry run reports the same "not
+                # found" the real call would, rather than previewing success.
+                forwards = await backend.list_port_forwards()
+                if not any(isinstance(f, dict) and f.get("_id") == forward_id for f in forwards):
+                    return err(f"port forward {forward_id} not found")
+                return format_json(
+                    {
+                        "dry_run": True,
+                        "controller": controller,
+                        "would_update": {"forward_id": forward_id, "patch": updates},
+                        "summary": (
+                            f"Would update port forward {forward_id} ({len(updates)} field(s))"
+                        ),
+                    }
+                )
             outcome = await verified_update(
                 lister=backend.list_port_forwards,
                 updater=lambda: backend.update_port_forward(forward_id, updates),
@@ -193,44 +208,29 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=DESTRUCTIVE)
-    @audited("delete_port_forward", mutates=True)
+    @audited("delete_port_forward", mutates=True, risk="high")
     async def delete_port_forward(
         forward_id: str,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
-        """Preview deletion of a port-forward (DNAT) rule.
+        """Delete a port-forward (DNAT) rule, after the person approves or a token is confirmed.
 
-        v0.7.0: this tool no longer deletes on its own. It returns a preview
-        envelope with a ``token``; call ``confirm_destructive_action(token)``
-        to commit the delete. Tokens expire after 5 minutes.
+        Approval: by default (``MCP_UNIFI_APPROVAL=token``) it deletes nothing
+        and returns a preview ``token`` for ``confirm_destructive_action``
+        (expires in 5 minutes). With ``MCP_UNIFI_APPROVAL=elicit`` the server
+        asks the person and deletes in this call only once they approve.
+        ``dry_run=True`` returns ``would_delete`` with no token.
 
-        Side effects:
-        - None until ``confirm_destructive_action`` runs against the token.
-        - On confirm: removes the NAT rule. The internal service stops
-          being reachable from the WAN immediately.
-        - ``dry_run=True`` returns the legacy ``would_delete`` envelope with
-          no token — purely informational, no commit step possible.
+        When run: the service stops being reachable from the WAN at once.
 
         Example: delete_port_forward(forward_id="65f...")
 
         Args:
             forward_id: The ``_id`` from ``list_port_forwards``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: ``True`` skips token generation and returns the legacy
-                ``{"dry_run": true, ...}`` envelope. ``False`` (default)
-                generates a preview token that must be confirmed.
+            controller: Name of the UniFi controller to target.
+            dry_run: True returns ``would_delete`` only, with no token.
         """
-        if dry_run:
-            return format_json(
-                {
-                    "dry_run": True,
-                    "controller": controller,
-                    "would_delete": {"forward_id": forward_id},
-                    "summary": f"Would delete port forward {forward_id}",
-                }
-            )
         try:
             backend = resolve_backend(registry, controller)
             forwards = await backend.list_port_forwards()
@@ -245,6 +245,16 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         )
         if target is None:
             return err(f"port forward {forward_id} not found")
+
+        if dry_run:
+            return format_json(
+                {
+                    "dry_run": True,
+                    "controller": controller,
+                    "would_delete": {"forward_id": forward_id},
+                    "summary": f"Would delete port forward {forward_id}",
+                }
+            )
 
         resource = {
             "_id": forward_id,

@@ -110,6 +110,7 @@ DESTRUCTIVE_TOOLS: frozenset[str] = frozenset(
         "block_client",
         "unblock_client",
         "reconnect_client",
+        "update_clients",
         # devices
         "restart_device",
         "locate_device",
@@ -135,10 +136,13 @@ DESTRUCTIVE_TOOLS: frozenset[str] = frozenset(
         "provision_camera",
         # Phase 4 destructive (UCG-Fiber security/VPN settings)
         "set_guest_portal",
+        "set_mdns_services",
         "set_threat_management",
         "create_honeypot",
         "delete_honeypot",
         "set_teleport_enabled",
+        # Rolling firmware update (one approval for the whole plan)
+        "start_firmware_update",
     }
 )
 

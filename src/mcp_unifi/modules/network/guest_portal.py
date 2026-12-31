@@ -54,6 +54,7 @@ record.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -62,6 +63,10 @@ from mcp_unifi.clients.errors import safe_error
 from mcp_unifi.clients.unifi import UniFiError
 from mcp_unifi.dispatcher import resolve_backend
 from mcp_unifi.modules._audit import audited
+from mcp_unifi.modules._params import (
+    GuestPortalAuth,
+    PositiveMinutes,
+)
 from mcp_unifi.modules.network._common import format_json, make_err
 from mcp_unifi.modules.network._pending import format_preview_envelope, get_pending_actions
 from mcp_unifi.redaction import redact
@@ -143,29 +148,24 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     err = make_err(settings)
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_guest_portal", mutates=False)
+    @audited("get_guest_portal", mutates=False, risk="low")
     async def get_guest_portal(controller: str = "default") -> str:
         """Show the guest captive-portal configuration for the site.
 
-        The portal is a **site setting** (``guest_access``), not a property of
-        any WLAN. Turning a WLAN off "Hotspot" mode does not disable the
-        portal — check and change it here.
+        The portal is a site setting (``guest_access``), not a WLAN property:
+        turning off a WLAN's hotspot mode does not disable it.
 
         Side effects: None (read-only).
 
-        Returns ``portal_enabled`` (the click-through page toggle), ``auth``
-        (``"none"`` means a bare Connect button with no credential),
-        ``expire``/``expire_number``/``expire_unit`` (how long an authorised
-        guest session lasts before the page reappears), ``redirect_enabled``
-        and ``redirect_url``, the ``restricted_subnet_*`` entries, and the
-        payment/voucher/Facebook toggles. ``portal_enabled`` and ``auth`` are
-        independent axes.
+        Returns ``portal_enabled``, ``auth`` (``"none"`` is a bare Connect button),
+        ``expire``/``expire_number``/``expire_unit`` (guest session length),
+        ``redirect_enabled``, ``redirect_url``, the ``restricted_subnet_*``
+        entries, and the payment, voucher and Facebook toggles.
 
         Example: get_guest_portal(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -183,11 +183,11 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         return format_json(redact(_project(record)))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("set_guest_portal", mutates=True)
+    @audited("set_guest_portal", mutates=True, risk="high")
     async def set_guest_portal(
         portal_enabled: bool | None = None,
-        auth: str | None = None,
-        expire_minutes: int | None = None,
+        auth: GuestPortalAuth | None = None,
+        expire_minutes: PositiveMinutes | None = None,
         restricted_subnet_1: str | None = None,
         restricted_subnet_2: str | None = None,
         restricted_subnet_3: str | None = None,
@@ -196,47 +196,32 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Change the guest captive-portal configuration.
 
-        Set ``portal_enabled=False`` to remove the click-through "Connect"
-        page that guests see on every reconnection.
+        ``portal_enabled=False`` removes the click-through Connect page.
 
         Side effects:
-        - Read-modify-writes the site's ``guest_access`` setting. Only the
-          fields you pass are altered; the rest of the record is written back
-          unchanged (full-object write, never a partial body).
-        - **Does not weaken network isolation** when isolation is enforced by
-          firewall rules or a guest VLAN. The portal is an interstitial
-          authorisation page, not a security boundary. Disabling it changes
-          who sees a login screen, not who can reach what.
-        - Guests already authorised keep their existing session until it
-          expires; the change affects subsequent authorisations.
-        - Returns a before/after diff so any collateral edit by the controller
-          is visible rather than silent.
-        - Mutates controller state. ``dry_run=True`` previews; otherwise this
-          returns a confirmation token that must be passed to
-          ``confirm_destructive_action`` to commit.
-
-        Idempotent: applying the same values twice leaves the same state.
+        - Read-modify-writes the site's ``guest_access`` setting; only the fields
+          you pass change. Returns a before/after diff.
+        - The portal is not a security boundary: isolation comes from firewall
+          rules or a guest VLAN. Already-authorised guests keep their session.
+        - ``dry_run=True`` previews. Otherwise, by default
+          (``MCP_UNIFI_APPROVAL=token``) it returns a token for
+          ``confirm_destructive_action``; with ``MCP_UNIFI_APPROVAL=elicit`` the
+          person is asked and it is written in this call once they approve.
 
         Example: set_guest_portal(portal_enabled=False)
 
         Args:
-            portal_enabled: ``False`` disables the captive portal entirely.
-                ``True`` re-enables it. ``None`` (default) leaves it alone.
-            auth: Portal authentication mode: ``"none"`` (click-through, no
-                credential), ``"hotspot"``, or ``"custom"``. ``None``
-                (default) leaves it alone. Independent of ``portal_enabled``.
-            expire_minutes: How long an authorised guest session lasts before
-                the portal reappears, in minutes (e.g. ``480`` for 8 hours).
-                ``None`` (default) leaves it alone.
-            restricted_subnet_1: CIDR that authorised guests may NOT reach
-                (the controller's "restricted subnets"). ``""`` clears the
-                slot; ``None`` (default) leaves it alone.
-            restricted_subnet_2: Second restricted CIDR, same semantics.
-            restricted_subnet_3: Third restricted CIDR, same semantics.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted patch and no confirmation token.
+            portal_enabled: ``False`` disables the portal, ``True`` enables it.
+                ``None`` (default) leaves it.
+            auth: ``"none"`` (click-through), ``"hotspot"`` or ``"custom"``.
+                ``None`` leaves it.
+            expire_minutes: Guest session length in minutes. ``None`` leaves it.
+            restricted_subnet_1: CIDR authorised guests may NOT reach. ``""``
+                clears the slot; ``None`` leaves it.
+            restricted_subnet_2: Second restricted CIDR, same rules.
+            restricted_subnet_3: Third restricted CIDR, same rules.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the patch without a token or a write.
         """
         patch: dict[str, Any] = {}
         for key, value in (
@@ -245,6 +230,11 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             ("restricted_subnet_3", restricted_subnet_3),
         ):
             if value is not None:
+                if value:
+                    try:
+                        ipaddress.ip_network(value, strict=False)
+                    except ValueError:
+                        return err(f"{key} {value!r} is not a CIDR (e.g. 192.168.0.0/16)")
                 patch[key] = value
         if portal_enabled is not None:
             patch["portal_enabled"] = portal_enabled

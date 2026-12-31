@@ -29,8 +29,12 @@ export default defineConfig({
             { label: 'Multi-Site Setup', link: '/guides/multi-site/' },
             { label: 'Access Setup', link: '/guides/access-setup/' },
             { label: 'Dry-Run & Audit Log', link: '/guides/dry-run-audit/' },
+            { label: 'Backup and Restore', link: '/guides/backup-restore/' },
+            { label: 'Authentication', link: '/guides/auth/' },
             { label: 'Security Model', link: '/guides/security/' },
-            { label: 'Migrate from v0.x', link: '/guides/migration/' },
+            { label: 'UniFi Network 11', link: '/guides/network-11/' },
+            { label: 'Upgrade and Roll Back', link: '/guides/migration/' },
+            { label: 'Troubleshooting', link: '/guides/troubleshooting/' },
           ],
         },
         {
@@ -38,13 +42,16 @@ export default defineConfig({
           items: [
             { label: 'Claude Desktop', link: '/recipes/claude-desktop/' },
             { label: 'Claude Code', link: '/recipes/claude-code/' },
+            { label: 'Codex', link: '/recipes/codex/' },
             { label: 'Cursor', link: '/recipes/cursor/' },
             { label: 'Cline', link: '/recipes/cline/' },
+            { label: 'Any MCP Client', link: '/recipes/generic/' },
           ],
         },
         {
           label: 'Reference',
           items: [
+            { label: 'Compatibility', link: '/reference/compatibility/' },
             { label: 'Network Tools', link: '/reference/network/' },
             { label: 'Protect Tools', link: '/reference/protect/' },
             { label: 'Access Tools', link: '/reference/access/' },

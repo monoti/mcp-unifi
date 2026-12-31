@@ -12,13 +12,20 @@ audit + dry-run uniformly.
 
 from __future__ import annotations
 
+import asyncio
+import time
+import weakref
 from typing import Any, Protocol, runtime_checkable
 
 from mcp_unifi.clients.access import AccessClient
 from mcp_unifi.clients.access_stubs import AccessStubState
+from mcp_unifi.clients.errors import DiagnosticError, mark_accepted_but_unread
+from mcp_unifi.clients.integration import IntegrationWrites, WriteApi, ZoneFirewallState
+from mcp_unifi.clients.mac import normalize_mac, same_mac
 from mcp_unifi.clients.protect import ProtectClient
 from mcp_unifi.clients.protect_stubs import ProtectStubState
 from mcp_unifi.clients.stats_shape import (
+    GATEWAY_TYPES,
     shape_client_stats,
     shape_device_stats,
     shape_gateway_stats,
@@ -26,8 +33,33 @@ from mcp_unifi.clients.stats_shape import (
     shape_system_info,
 )
 from mcp_unifi.clients.stubs import StubState
+from mcp_unifi.clients.system_log import (
+    client_matcher,
+    detection_from_alert,
+    detection_from_flow,
+    finish_detections,
+)
 from mcp_unifi.clients.unifi import UniFiClient, UniFiError
+from mcp_unifi.clients.zone_firewall_stubs import v1_network_id as stub_v1_network_id
 from mcp_unifi.models import UniFiRecord
+
+#: One lock per controller around a read, edit and write-back of a whole list
+#: or record. Two calls in this process would otherwise read the same list and
+#: the second write would drop the first one's edit (Codex review, PR #295).
+#: Keyed by the backend object, not the controller name, so "default" and the
+#: controller's own name share one lock (Codex review round 2).
+#: Weak keys: a lock lives exactly as long as its backend, so a rebuilt server
+#: never inherits a lock bound to an old event loop (Codex review round 3).
+#: It cannot see an edit made in the UniFi UI at the same moment.
+_WRITE_LOCKS: weakref.WeakKeyDictionary[object, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def write_lock(backend: object) -> asyncio.Lock:
+    """The lock for ``backend``. Not reentrant: never take it twice in one call."""
+    lock = _WRITE_LOCKS.get(backend)
+    if lock is None:
+        lock = _WRITE_LOCKS[backend] = asyncio.Lock()
+    return lock
 
 
 @runtime_checkable
@@ -44,6 +76,7 @@ class Backend(Protocol):
     async def get_device_by_mac(self, mac: str) -> UniFiRecord | None: ...
     async def update_device(self, device_id: str, patch: dict[str, Any]) -> UniFiRecord | None: ...
     async def restart_device(self, mac: str) -> bool: ...
+    async def upgrade_device(self, mac: str) -> bool: ...
     async def locate_device(self, mac: str, on: bool) -> bool: ...
     async def set_port_state(
         self,
@@ -80,6 +113,18 @@ class Backend(Protocol):
     # ----- Zone-Based Firewall (v2) ---------------------------------------
     async def list_firewall_policies(self) -> list[UniFiRecord]: ...
     async def list_firewall_zones(self) -> list[UniFiRecord]: ...
+
+    # ----- Zone-Based Firewall writes (Integration API v1, ADR 0009) -------
+    async def zone_firewall_state(self) -> ZoneFirewallState: ...
+    async def v1_network_id(self, network_id: str) -> str | None: ...
+    async def list_v1_firewall_zones(self) -> list[UniFiRecord]: ...
+    async def list_v1_firewall_policies(self) -> list[UniFiRecord]: ...
+    async def get_v1_firewall_policy(self, policy_id: str) -> UniFiRecord | None: ...
+    async def create_v1_firewall_policy(self, body: dict[str, Any]) -> UniFiRecord: ...
+    async def update_v1_firewall_policy(
+        self, policy_id: str, body: dict[str, Any]
+    ) -> UniFiRecord: ...
+    async def delete_v1_firewall_policy(self, policy_id: str) -> bool: ...
 
     # ----- Firewall groups ------------------------------------------------
     async def list_firewall_groups(self) -> list[UniFiRecord]: ...
@@ -146,6 +191,8 @@ class Backend(Protocol):
     async def find_user_by_mac(self, mac: str) -> UniFiRecord | None: ...
     async def create_dhcp_lease(self, payload: dict[str, Any]) -> UniFiRecord: ...
     async def update_dhcp_lease(self, user_id: str, payload: dict[str, Any]) -> UniFiRecord: ...
+    async def list_user_records(self) -> list[UniFiRecord]: ...
+    async def update_user(self, user_id: str, patch: dict[str, Any]) -> UniFiRecord: ...
     async def delete_dhcp_lease(self, lease_id: str) -> bool: ...
 
     # ----- Port forwarding ------------------------------------------------
@@ -159,8 +206,9 @@ class Backend(Protocol):
     # ----- Observability --------------------------------------------------
     async def get_site_health(self) -> list[UniFiRecord]: ...
     async def get_wan_status(self) -> UniFiRecord: ...
-    async def list_events(self, limit: int) -> list[UniFiRecord]: ...
-    async def list_alarms(self, limit: int, archived: bool) -> list[UniFiRecord]: ...
+    async def list_events(self, limit: int, hours: int) -> UniFiRecord: ...
+    async def list_alarms(self, limit: int, archived: bool, hours: int) -> UniFiRecord: ...
+    async def list_threat_detections(self, hours: int, limit: int, client: str) -> UniFiRecord: ...
     async def trigger_speedtest(self) -> UniFiRecord: ...
     async def get_speedtest_results(self, limit: int) -> list[UniFiRecord]: ...
 
@@ -177,6 +225,7 @@ class Backend(Protocol):
     # ----- Site settings (Threat Mgmt, Honeypot, Teleport) ---------------
     async def get_setting(self, key: str) -> UniFiRecord: ...
     async def set_setting(self, key: str, patch: dict[str, Any]) -> UniFiRecord: ...
+    async def get_global_network_config(self) -> UniFiRecord: ...
 
 
 class StubBackend:
@@ -202,6 +251,9 @@ class StubBackend:
 
     async def restart_device(self, mac: str) -> bool:
         return self.state.restart_device(mac)
+
+    async def upgrade_device(self, mac: str) -> bool:
+        return self.state.upgrade_device(mac)
 
     async def locate_device(self, mac: str, on: bool) -> bool:
         return self.state.locate_device(mac, on)
@@ -268,6 +320,37 @@ class StubBackend:
 
     async def list_firewall_zones(self) -> list[UniFiRecord]:
         return self.state.list_firewall_zones()
+
+    # ----- Zone-Based Firewall writes (Integration API v1, ADR 0009) -------
+    async def zone_firewall_state(self) -> ZoneFirewallState:
+        return self.state.zone_firewall.state
+
+    async def v1_network_id(self, network_id: str) -> str | None:
+        for net in self.state.list_networks():
+            if net.get("_id") == network_id:
+                return stub_v1_network_id(net)
+        return None
+
+    async def list_v1_firewall_zones(self) -> list[UniFiRecord]:
+        return self.state.zone_firewall.zones(self.state.list_networks())
+
+    async def list_v1_firewall_policies(self) -> list[UniFiRecord]:
+        return self.state.zone_firewall.list_policies()
+
+    async def get_v1_firewall_policy(self, policy_id: str) -> UniFiRecord | None:
+        return self.state.zone_firewall.get_policy(policy_id)
+
+    async def create_v1_firewall_policy(self, body: dict[str, Any]) -> UniFiRecord:
+        self.state._check_failure("create_v1_firewall_policy")
+        return self.state.zone_firewall.create_policy(body)
+
+    async def update_v1_firewall_policy(self, policy_id: str, body: dict[str, Any]) -> UniFiRecord:
+        self.state._check_failure("update_v1_firewall_policy")
+        return self.state.zone_firewall.update_policy(policy_id, body)
+
+    async def delete_v1_firewall_policy(self, policy_id: str) -> bool:
+        self.state._check_failure("delete_v1_firewall_policy")
+        return self.state.zone_firewall.delete_policy(policy_id)
 
     # ----- Firewall groups ------------------------------------------------
     async def list_firewall_groups(self) -> list[UniFiRecord]:
@@ -389,6 +472,12 @@ class StubBackend:
     async def update_dhcp_lease(self, user_id: str, payload: dict[str, Any]) -> UniFiRecord:
         return self.state.update_dhcp_lease(user_id, payload)
 
+    async def list_user_records(self) -> list[UniFiRecord]:
+        return self.state.list_user_records()
+
+    async def update_user(self, user_id: str, patch: dict[str, Any]) -> UniFiRecord:
+        return self.state.update_user(user_id, patch)
+
     async def delete_dhcp_lease(self, lease_id: str) -> bool:
         return self.state.delete_dhcp_lease(lease_id)
 
@@ -414,11 +503,47 @@ class StubBackend:
     async def get_wan_status(self) -> UniFiRecord:
         return self.state.get_wan_status()
 
-    async def list_events(self, limit: int) -> list[UniFiRecord]:
-        return self.state.list_events(limit)
+    @staticmethod
+    def _stub_log(key: str, records: list[UniFiRecord]) -> UniFiRecord:
+        # Same keys as the real client's envelope, so a caller (or a test)
+        # cannot tell the shapes apart; ``source`` says it is the stub.
+        return {
+            "source": "stub mode (sample data, no controller was called)",
+            "window": None,
+            "window_fully_read": True,
+            "total": len(records),
+            "returned": len(records),
+            "more_available": False,
+            key: records,
+        }
 
-    async def list_alarms(self, limit: int, archived: bool) -> list[UniFiRecord]:
-        return self.state.list_alarms(limit, archived)
+    async def list_events(self, limit: int, hours: int) -> UniFiRecord:
+        return self._stub_log("events", self.state.list_events(limit))
+
+    async def list_alarms(self, limit: int, archived: bool, hours: int) -> UniFiRecord:
+        return self._stub_log("alarms", self.state.list_alarms(limit, archived))
+
+    async def list_threat_detections(self, hours: int, limit: int, client: str) -> UniFiRecord:
+        if client and client_matcher(client) is None:
+            raise DiagnosticError(f"client must be an IP address or a MAC address, got {client!r}")
+        end_ms = int(time.time() * 1000)
+        start_ms = end_ms - hours * 3_600_000
+        flow_rows, alert_rows = self.state.ips_rows(start_ms, end_ms)
+        flows = [d for d in (detection_from_flow(r) for r in flow_rows) if d is not None]
+        alerts = [detection_from_alert(r) for r in alert_rows]
+        sources: list[dict[str, Any]] = [
+            {"endpoint": "stub traffic-flows", "ok": True, "rows_read": len(flow_rows)},
+            {"endpoint": "stub system-log/threat-alert", "ok": True, "rows_read": len(alert_rows)},
+        ]
+        return finish_detections(
+            flows,
+            alerts,
+            sources=sources,
+            failures=[],
+            window=(hours, start_ms, end_ms),
+            client=client,
+            limit=limit,
+        )
 
     async def trigger_speedtest(self) -> UniFiRecord:
         return self.state.trigger_speedtest()
@@ -437,9 +562,8 @@ class StubBackend:
         return shape_gateway_stats(gateway)
 
     async def get_device_stats(self, mac: str) -> UniFiRecord | None:
-        target = mac.lower()
         record = next(
-            (d for d in self.state.list_devices() if str(d.get("mac", "")).lower() == target),
+            (d for d in self.state.list_devices() if same_mac(d.get("mac"), mac)),
             None,
         )
         if record is None:
@@ -468,6 +592,9 @@ class StubBackend:
     async def set_setting(self, key: str, patch: dict[str, Any]) -> UniFiRecord:
         return self.state.set_setting(key, patch)
 
+    async def get_global_network_config(self) -> UniFiRecord:
+        return self.state.get_global_network_config()
+
 
 class RealBackend:
     """Async backend wrapping a :class:`UniFiClient` for real HTTP calls.
@@ -478,8 +605,11 @@ class RealBackend:
     once instead of inside every tool.
     """
 
-    def __init__(self, client: UniFiClient) -> None:
+    def __init__(self, client: UniFiClient, write_api: WriteApi = "auto") -> None:
         self.client = client
+        # Network and WLAN writes route through here (ADR 0008); reads stay
+        # on the private client.
+        self.writes = IntegrationWrites(client, write_api)
 
     # ----- Devices --------------------------------------------------------
     async def list_devices(self) -> list[UniFiRecord]:
@@ -487,14 +617,28 @@ class RealBackend:
 
     async def get_device_by_mac(self, mac: str) -> UniFiRecord | None:
         devices = await self.client.list_devices()
-        return next((d for d in devices if d.get("mac") == mac), None)
+        return next((d for d in devices if same_mac(d.get("mac"), mac)), None)
 
     async def update_device(self, device_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
         record = await self.client.update_device(device_id, patch)
-        return record or None
+        if record:
+            return record
+        # A 2xx whose ``data`` list is empty is still a successful write.
+        # Returning None here made the tools report "device not found" for a
+        # change that had been applied. Re-read the record; if the listing
+        # does not have it either, return what was written.
+        devices = await self.client.list_devices()
+        current = next(
+            (d for d in devices if isinstance(d, dict) and d.get("_id") == device_id), None
+        )
+        return current if current is not None else {"_id": device_id, **patch}
 
     async def restart_device(self, mac: str) -> bool:
         await self.client.restart_device(mac)
+        return True
+
+    async def upgrade_device(self, mac: str) -> bool:
+        await self.client.upgrade_device(mac)
         return True
 
     async def locate_device(self, mac: str, on: bool) -> bool:
@@ -510,13 +654,36 @@ class RealBackend:
         poe_mode: str | None,
         portconf_id: str | None,
     ) -> UniFiRecord | None:
+        # The whole override list is read, edited and sent back. Two ports set
+        # at once would each start from the same list, and the second write
+        # would undo the first.
+        async with write_lock(self.client):
+            return await self._set_port_state(device_mac, port_idx, enable, poe_mode, portconf_id)
+
+    async def _set_port_state(
+        self,
+        device_mac: str,
+        port_idx: int,
+        enable: bool | None,
+        poe_mode: str | None,
+        portconf_id: str | None,
+    ) -> UniFiRecord | None:
         devices = await self.client.list_devices()
-        target = next((d for d in devices if d.get("mac") == device_mac), None)
+        target = next((d for d in devices if same_mac(d.get("mac"), device_mac)), None)
         if target is None:
+            return None
+        # Same rule as the stub: only a port the device itself reports can be
+        # overridden. Without this, a port number the device does not have
+        # (999, say) was written as an override, and a device with no port
+        # table at all was written to as if it were a switch.
+        ports = target.get("port_table")
+        if not isinstance(ports, list) or not any(
+            isinstance(p, dict) and p.get("port_idx") == port_idx for p in ports
+        ):
             return None
         device_id = target.get("_id")
         if not device_id:
-            raise UniFiError(f"device {device_mac} has no _id")
+            raise DiagnosticError(f"device {device_mac} has no _id")
         existing = list(target.get("port_overrides") or [])
         # The controller replaces port_overrides wholesale, so the new entry
         # for this port must start from the current one or every other field
@@ -539,26 +706,26 @@ class RealBackend:
         return await self.client.list_networks()
 
     async def create_network(self, payload: dict[str, Any]) -> UniFiRecord:
-        return await self.client.create_network(payload)
+        return await self.writes.create_network(payload)
 
     async def update_network(self, network_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
-        return await self.client.update_network(network_id, patch)
+        return await self.writes.update_network(network_id, patch)
 
     async def delete_network(self, network_id: str) -> bool:
-        return await self.client.delete_network(network_id)
+        return await self.writes.delete_network(network_id)
 
     # ----- WLANs ----------------------------------------------------------
     async def list_wlans(self) -> list[UniFiRecord]:
         return await self.client.list_wlans()
 
     async def create_wlan(self, payload: dict[str, Any]) -> UniFiRecord:
-        return await self.client.create_wlan(payload)
+        return await self.writes.create_wlan(payload)
 
     async def update_wlan(self, wlan_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
-        return await self.client.update_wlan(wlan_id, patch)
+        return await self.writes.update_wlan(wlan_id, patch)
 
     async def delete_wlan(self, wlan_id: str) -> bool:
-        return await self.client.delete_wlan(wlan_id)
+        return await self.writes.delete_wlan(wlan_id)
 
     # ----- Firewall -------------------------------------------------------
     async def list_firewall_rules(self) -> list[UniFiRecord]:
@@ -579,6 +746,35 @@ class RealBackend:
 
     async def list_firewall_zones(self) -> list[UniFiRecord]:
         return await self.client.list_firewall_zones()
+
+    # ----- Zone-Based Firewall writes (Integration API v1, ADR 0009) -------
+    async def zone_firewall_state(self) -> ZoneFirewallState:
+        return await self.writes.zone_firewall_state()
+
+    async def v1_network_id(self, network_id: str) -> str | None:
+        for net in await self.client.list_networks():
+            if net.get("_id") == network_id:
+                ext = net.get("external_id")
+                return ext if isinstance(ext, str) and ext else None
+        return None
+
+    async def list_v1_firewall_zones(self) -> list[UniFiRecord]:
+        return await self.writes.list_firewall_zones()
+
+    async def list_v1_firewall_policies(self) -> list[UniFiRecord]:
+        return await self.writes.list_firewall_policies()
+
+    async def get_v1_firewall_policy(self, policy_id: str) -> UniFiRecord | None:
+        return await self.writes.get_firewall_policy(policy_id)
+
+    async def create_v1_firewall_policy(self, body: dict[str, Any]) -> UniFiRecord:
+        return await self.writes.create_firewall_policy(body)
+
+    async def update_v1_firewall_policy(self, policy_id: str, body: dict[str, Any]) -> UniFiRecord:
+        return await self.writes.update_firewall_policy(policy_id, body)
+
+    async def delete_v1_firewall_policy(self, policy_id: str) -> bool:
+        return await self.writes.delete_firewall_policy(policy_id)
 
     # ----- Firewall groups ------------------------------------------------
     async def list_firewall_groups(self) -> list[UniFiRecord]:
@@ -675,14 +871,16 @@ class RealBackend:
     async def list_clients(self) -> list[UniFiRecord]:
         return await self.client.list_clients()
 
+    # The controller keys its stamgr commands on the MAC it stores (lower
+    # case, colon separated); send that form whatever the caller typed.
     async def block_client(self, mac: str) -> UniFiRecord | None:
-        return await self.client.block_client(mac)
+        return await self.client.block_client(normalize_mac(mac))
 
     async def unblock_client(self, mac: str) -> UniFiRecord | None:
-        return await self.client.unblock_client(mac)
+        return await self.client.unblock_client(normalize_mac(mac))
 
     async def reconnect_client(self, mac: str) -> bool:
-        await self.client.reconnect_client(mac)
+        await self.client.reconnect_client(normalize_mac(mac))
         return True
 
     async def top_talkers(self, limit: int) -> list[UniFiRecord]:
@@ -700,6 +898,12 @@ class RealBackend:
 
     async def update_dhcp_lease(self, user_id: str, payload: dict[str, Any]) -> UniFiRecord:
         return await self.client.update_dhcp_lease(user_id, payload)
+
+    async def list_user_records(self) -> list[UniFiRecord]:
+        return await self.client.list_user_records()
+
+    async def update_user(self, user_id: str, patch: dict[str, Any]) -> UniFiRecord:
+        return await self.client.update_user(user_id, patch)
 
     async def delete_dhcp_lease(self, lease_id: str) -> bool:
         return await self.client.delete_dhcp_lease(lease_id)
@@ -730,11 +934,14 @@ class RealBackend:
                 return h
         return {"subsystem": "wan", "status": "unknown"}
 
-    async def list_events(self, limit: int) -> list[UniFiRecord]:
-        return await self.client.list_events(limit)
+    async def list_events(self, limit: int, hours: int) -> UniFiRecord:
+        return await self.client.list_events(limit, hours)
 
-    async def list_alarms(self, limit: int, archived: bool) -> list[UniFiRecord]:
-        return await self.client.list_alarms(limit, archived)
+    async def list_alarms(self, limit: int, archived: bool, hours: int) -> UniFiRecord:
+        return await self.client.list_alarms(limit, archived, hours)
+
+    async def list_threat_detections(self, hours: int, limit: int, client: str) -> UniFiRecord:
+        return await self.client.list_threat_detections(hours, limit, client)
 
     async def trigger_speedtest(self) -> UniFiRecord:
         return await self.client.trigger_speedtest()
@@ -749,7 +956,7 @@ class RealBackend:
     async def get_gateway_stats(self) -> UniFiRecord:
         devices = await self.client.list_devices()
         gateway = next(
-            (d for d in devices if isinstance(d, dict) and d.get("type") in ("ugw", "udm")),
+            (d for d in devices if isinstance(d, dict) and d.get("type") in GATEWAY_TYPES),
             None,
         )
         if gateway is None:
@@ -758,9 +965,8 @@ class RealBackend:
 
     async def get_device_stats(self, mac: str) -> UniFiRecord | None:
         devices = await self.client.list_devices()
-        target = mac.lower()
         record = next(
-            (d for d in devices if isinstance(d, dict) and str(d.get("mac", "")).lower() == target),
+            (d for d in devices if isinstance(d, dict) and same_mac(d.get("mac"), mac)),
             None,
         )
         if record is None:
@@ -787,7 +993,19 @@ class RealBackend:
         return await self.client.get_setting(key)
 
     async def set_setting(self, key: str, patch: dict[str, Any]) -> UniFiRecord:
-        return await self.client.set_setting(key, patch)
+        record = await self.client.set_setting(key, patch)
+        # A 2xx with no record is still a successful write. Tools report the
+        # state from this record, and an empty one reads as "off".
+        if record:
+            return record
+        try:
+            return await self.client.get_setting(key)
+        except UniFiError as exc:
+            mark_accepted_but_unread(exc)
+            raise
+
+    async def get_global_network_config(self) -> UniFiRecord:
+        return await self.client.get_global_network_config()
 
 
 @runtime_checkable
@@ -875,7 +1093,30 @@ class ProtectRealBackend:
     async def update_camera(self, camera_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
         record = await self.client.update_camera(camera_id, patch)
         if not record:
+            # A 2xx with no body says nothing about what was stored: read it.
+            try:
+                record = await self.client.get_camera(camera_id)
+            except UniFiError as exc:
+                mark_accepted_but_unread(exc)
+                raise
+        if not record:
             return None
+        # Protect can answer 200 and leave out a setting it does not know. For
+        # the privacy mask, "it worked" would then mean a camera still filming.
+        missed = [
+            f"{section}.{key}"
+            for section, inner in patch.items()
+            for key, value in inner.items()
+            if not isinstance(record.get(section), dict) or record[section].get(key) != value
+        ]
+        if missed:
+            error = DiagnosticError(
+                f"Protect accepted the request, but the camera record does not show "
+                f"{', '.join(missed)} as requested, so the change is not confirmed. This "
+                f"Protect version may not support it. Check the camera in the Protect app."
+            )
+            error.outcome_unknown = True
+            raise error
         return record
 
     async def list_events(

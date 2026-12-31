@@ -37,6 +37,10 @@ DESTRUCTIVE_TOOLS: frozenset[str] = frozenset(
         "create_firewall_rule",
         "update_firewall_rule",
         "delete_firewall_rule",
+        # zone-based firewall policies (Integration API)
+        "create_firewall_policy",
+        "update_firewall_policy",
+        "delete_firewall_policy",
         # firewall groups
         "create_firewall_group",
         "update_firewall_group",
@@ -75,6 +79,7 @@ DESTRUCTIVE_TOOLS: frozenset[str] = frozenset(
         "block_client",
         "unblock_client",
         "reconnect_client",
+        "update_clients",
         # devices
         "restart_device",
         "locate_device",
@@ -100,10 +105,13 @@ DESTRUCTIVE_TOOLS: frozenset[str] = frozenset(
         "provision_camera",
         # Phase 4 destructive (UCG-Fiber security/VPN settings)
         "set_guest_portal",
+        "set_mdns_services",
         "set_threat_management",
         "create_honeypot",
         "delete_honeypot",
         "set_teleport_enabled",
+        # Rolling firmware update (one approval for the whole plan)
+        "start_firmware_update",
     }
 )
 
@@ -122,19 +130,29 @@ COMPOSITE_TOOLS: frozenset[str] = frozenset(
 
 MIN_DESCRIPTION_LEN = 50
 
+#: Every client pays for every description in ``tools/list`` on every session.
+#: These caps keep long reference text in the docs site, where
+#: ``restore_config``'s full plan rules already live. Raise them only for text
+#: an agent needs in order to act safely.
+MAX_DESCRIPTION_LEN = 2200
+MAX_AVERAGE_DESCRIPTION_LEN = 520
+#: Parameter descriptions ride in ``inputSchema`` on the same ``tools/list``, so
+#: prose moved below ``Args:`` must not escape the budget.
+MAX_PARAM_DESCRIPTION_LEN = 300
+
 
 @pytest.fixture(scope="module")
 def all_tools() -> list[dict[str, Any]]:
     """Build the server in stub mode with every module enabled, list every tool.
 
-    Phase 3 added the Protect module; we explicitly enable it here so the
-    description allowlist below sees Protect's tools alongside Network's.
+    Protect and Access are enabled explicitly so the allowlists and the
+    length budget below see their tools alongside Network's.
     """
     import asyncio
     import os
 
     prior = os.environ.get("MCP_UNIFI_MODULES_ENABLED")
-    os.environ["MCP_UNIFI_MODULES_ENABLED"] = "network,protect"
+    os.environ["MCP_UNIFI_MODULES_ENABLED"] = "network,protect,access"
     try:
         settings = Settings(
             readonly=False, stub_mode=True, log_format="text", mcp_transport="stdio"
@@ -155,6 +173,12 @@ def all_tools() -> list[dict[str, Any]]:
         {
             "name": getattr(t, "name", None) or getattr(t, "key", "<unknown>"),
             "description": (getattr(t, "description", "") or "").strip(),
+            "params": {
+                key: (prop.get("description") or "")
+                for key, prop in (getattr(t, "parameters", None) or {})
+                .get("properties", {})
+                .items()
+            },
         }
         for t in tools
     ]
@@ -174,6 +198,29 @@ def test_descriptions_meet_minimum_length(all_tools: list[dict[str, Any]]) -> No
         if len(t["description"]) < MIN_DESCRIPTION_LEN
     ]
     assert not too_short, f"Descriptions shorter than {MIN_DESCRIPTION_LEN} chars: {too_short}"
+
+
+def test_descriptions_stay_within_the_token_budget(all_tools: list[dict[str, Any]]) -> None:
+    """No single description, and not the surface on average, grows unbounded."""
+    too_long = [
+        (t["name"], len(t["description"]))
+        for t in all_tools
+        if len(t["description"]) > MAX_DESCRIPTION_LEN
+    ]
+    assert not too_long, f"Descriptions longer than {MAX_DESCRIPTION_LEN} chars: {too_long}"
+    average = sum(len(t["description"]) for t in all_tools) / len(all_tools)
+    assert average <= MAX_AVERAGE_DESCRIPTION_LEN, (
+        f"Average description is {average:.0f} chars, over {MAX_AVERAGE_DESCRIPTION_LEN}"
+    )
+    long_params = [
+        (t["name"], key, len(text))
+        for t in all_tools
+        for key, text in t["params"].items()
+        if len(text) > MAX_PARAM_DESCRIPTION_LEN
+    ]
+    assert not long_params, (
+        f"Parameter descriptions longer than {MAX_PARAM_DESCRIPTION_LEN} chars: {long_params}"
+    )
 
 
 def test_destructive_tools_mention_dry_run(all_tools: list[dict[str, Any]]) -> None:

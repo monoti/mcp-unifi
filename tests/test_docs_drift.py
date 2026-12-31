@@ -5,7 +5,10 @@ tool count or a startup command drifts silently from the code, users hit
 broken commands or wrong numbers, and nothing in CI notices. That's what
 kept the pre-v0.9.0 quick starts broken for seven releases and what left
 "62 Network tools" prose in the README long after Network had grown past
-90 tools.
+90 tools. The same class later hid three more: install commands that start
+the HTTP transport for a stdio client, a ``pip install`` that fetches an
+unrelated PyPI package of the same name, and environment variables the code
+reads that no page lists.
 
 Scope: these are static tests over prose. They do not run the server.
 Whitelisted files are historical (CHANGELOG entries, phase design docs)
@@ -14,11 +17,16 @@ where stale-at-time-of-writing counts are intentional.
 
 from __future__ import annotations
 
+import ast
 import json
 import re
+import shlex
+import tomllib
 from pathlib import Path
 
 import pytest
+
+from mcp_unifi.config import Settings
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_JSON_PATH = REPO_ROOT / "docs" / "site" / "src" / "data" / "tool-manifest.json"
@@ -177,45 +185,35 @@ def test_no_stale_total_tool_counts() -> None:
 # Test 2: no user-facing prose claims a specific test-suite size
 # ---------------------------------------------------------------------------
 
-_TEST_COUNT_RE = re.compile(r"\b(\d{2,4})\+?\s+tests\b", re.IGNORECASE)
+_TEST_COUNT_RE = re.compile(r"\b(\d{1,3}(?:,\d{3})+|\d{2,})\+?\s+(?:\w+\s+)?tests\b", re.IGNORECASE)
 
 
 def test_no_stale_test_counts() -> None:
     """Prose test counts rot in the same way tool counts do.
 
-    A "619 tests" claim was stale within two months. This test fails on any
-    exact "N tests" prose so the maintainer either writes an approximate
-    ("~880 tests, run pytest --collect-only for the exact count") or drops
-    the number entirely.
+    A "619 tests" claim was stale within two months. An approximate count was
+    allowed until CONTRIBUTING's "~1900 tests" sat beside a suite well past
+    3,000, so no count is allowed now, exact or not.
     """
     offenders: list[str] = []
     for path in _user_facing_files():
         text = path.read_text(encoding="utf-8")
         for match in _TEST_COUNT_RE.finditer(text):
-            # An approximate "~880 tests" is fine — the tilde reads as a
-            # promise the number will drift, and we don't want to nag over
-            # every rounding-error update.
-            start_ctx = text[max(0, match.start() - 3) : match.start()]
-            if "~" in start_ctx or "about" in start_ctx.lower():
-                continue
             snippet = _snippet(text, match.start(), match.end())
-            offenders.append(
-                f"  {path.relative_to(REPO_ROOT)}: exact test count claim\n    → {snippet}"
-            )
+            offenders.append(f"  {path.relative_to(REPO_ROOT)}: test count claim\n    → {snippet}")
     if offenders:
         joined = "\n".join(offenders)
-        pytest.fail(
-            "User-facing docs quote an exact test count. Use an approximate "
-            "(prefix ~) or drop the number.\n\n"
-            f"{joined}"
-        )
+        pytest.fail(f"User-facing docs quote a test count. Drop the number.\n\n{joined}")
 
 
 # ---------------------------------------------------------------------------
 # Test 3: every documented `docker run mcp-unifi` command carries a token
 # ---------------------------------------------------------------------------
 
-_DOCKER_RUN_RE = re.compile(r"docker\s+run[^\n]*(?:\n[ \t]+[^\n]*)*")
+# Match ``docker run ... mcp-unifi:X.Y.Z`` commands across continued lines.
+_DOCKER_RUN_RE = re.compile(
+    r"docker\s+run(?:[^\n]*\\\s*\n[^\n]*)*[^\n]*(?<![\w/.-])mcp-unifi:\d[^\s]*"
+)
 
 
 def test_docker_run_examples_carry_auth_token() -> None:
@@ -231,12 +229,12 @@ def test_docker_run_examples_carry_auth_token() -> None:
     startup with ``ValueError`` and the reader could not tell why.
     """
     offenders: list[str] = []
+    seen = 0
     for path in _user_facing_files():
         text = path.read_text(encoding="utf-8")
         for match in _DOCKER_RUN_RE.finditer(text):
+            seen += 1
             block = match.group(0)
-            if "mcp-unifi" not in block:
-                continue
             has_token = "MCP_UNIFI_AUTH_TOKENS" in block
             has_optout = "MCP_UNIFI_AUTH_REQUIRED=false" in block
             if has_token or has_optout:
@@ -245,6 +243,7 @@ def test_docker_run_examples_carry_auth_token() -> None:
             offenders.append(
                 f"  {path.relative_to(REPO_ROOT)}: docker run without auth token\n    → {snippet}"
             )
+    assert seen >= 5, f"only {seen} docker run example(s) found; detector is blind"
     if offenders:
         joined = "\n".join(offenders)
         pytest.fail(
@@ -275,6 +274,854 @@ def test_historical_allowlist_files_exist() -> None:
             "Remove the stale entries from HISTORICAL_ALLOWLIST.\n\n"
             f"{joined}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Test 5: a documented stdio launch of the console script sets the transport
+# ---------------------------------------------------------------------------
+#
+# The default transport is streamable-http, which refuses to start without
+# MCP_UNIFI_AUTH_TOKENS. Nothing sets MCP_TRANSPORT=stdio for the console
+# script, so a uvx / pipx command that omits it exits at startup. The docs said
+# for a long time that it was "set automatically"; it is not.
+
+_FENCE_RE = re.compile(r"^([ \t]*)```([\w-]*)[ \t]*$")
+_SHELL_LANGS = frozenset({"bash", "sh", "shell", "zsh", "console"})
+# A transport is "chosen" when MCP_TRANSPORT is named, or when the command
+# plainly configures the HTTP transport (a token or the explicit opt-out).
+_TRANSPORT_CHOSEN = ("MCP_TRANSPORT", "MCP_UNIFI_AUTH_TOKENS", "MCP_UNIFI_AUTH_REQUIRED")
+
+
+def _code_blocks(text: str) -> list[tuple[str, str]]:
+    """Return ``(language, body)`` for every fenced block, body dedented by its fence."""
+    blocks: list[tuple[str, str]] = []
+    current: list[str] | None = None
+    indent = ""
+    lang = ""
+    for line in text.splitlines():
+        fence = _FENCE_RE.match(line)
+        if fence and current is None:
+            current, indent, lang = [], fence.group(1), fence.group(2).lower()
+        elif fence and current is not None:
+            blocks.append((lang, "\n".join(current)))
+            current = None
+        elif current is not None:
+            current.append(line[len(indent) :] if line.startswith(indent) else line)
+    return blocks
+
+
+def _shell_commands(block: str) -> list[str]:
+    """Join backslash-continued lines, so one command is one string."""
+    return re.sub(r"\\[ \t]*\n[ \t]*", " ", block).splitlines()
+
+
+def _launches_console_script(command: str) -> bool:
+    """True when a shell command starts the ``mcp-unifi`` console script.
+
+    Two shapes launch it: ``uvx ... mcp-unifi`` (the last token is the script
+    name, after ``--from <git url>``) and a bare ``mcp-unifi`` after any
+    ``NAME=value`` assignments, which is the pipx form. ``mcp-unifi-replay``,
+    ``helm install unifi mcp-unifi/mcp-unifi`` and ``--name mcp-unifi`` are not
+    launches.
+    """
+    try:
+        tokens = shlex.split(command, comments=False)
+    except ValueError:
+        return False
+    if "uvx" in tokens:
+        return tokens[-1] == "mcp-unifi" and "--from" in tokens
+    while tokens and re.fullmatch(r"[A-Z_][A-Z0-9_]*=\S*", tokens[0]):
+        tokens.pop(0)
+    return bool(tokens) and tokens[0] == "mcp-unifi"
+
+
+def _client_config_launches(block: str) -> list[dict[str, object]]:
+    """Return the server entries in a JSON client config that run the script."""
+    try:
+        data = json.loads(block)
+    except ValueError:
+        return []
+    found: list[dict[str, object]] = []
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    for entry in (servers or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        args = entry.get("args") or []
+        if entry.get("command") == "mcp-unifi" or (
+            entry.get("command") == "uvx" and args and args[-1] == "mcp-unifi"
+        ):
+            found.append(entry)
+    return found
+
+
+def _stdio_launch_offenders(text: str) -> tuple[int, list[str]]:
+    """Count console-script launches in ``text`` and list those with no transport."""
+    launches = 0
+    offenders: list[str] = []
+    for lang, block in _code_blocks(text):
+        for command in _shell_commands(block) if lang in _SHELL_LANGS else []:
+            if _launches_console_script(command):
+                launches += 1
+                if not any(name in command for name in _TRANSPORT_CHOSEN):
+                    offenders.append(command.strip()[:160])
+        for entry in _client_config_launches(block) if lang == "json" else []:
+            launches += 1
+            env = entry.get("env")
+            if not (isinstance(env, dict) and any(name in env for name in _TRANSPORT_CHOSEN)):
+                offenders.append(json.dumps(entry)[:160])
+    return launches, offenders
+
+
+def test_console_script_launches_choose_a_transport() -> None:
+    """A docs command that launches ``mcp-unifi`` must set ``MCP_TRANSPORT``.
+
+    The console script defaults to Streamable HTTP and exits with "HTTP
+    transport requires MCP_UNIFI_AUTH_TOKENS" when no token is set. uvx, pipx
+    and the Claude Desktop / Cursor / Claude Code stdio configs all launch it
+    as a subprocess, so each one has to say ``MCP_TRANSPORT=stdio`` (a command
+    prefix, a ``--env`` flag, or the ``env`` block of a JSON config).
+    """
+    launches = 0
+    offenders: list[str] = []
+    for path in _user_facing_files():
+        if path.suffix not in {".md", ".mdx"}:
+            continue
+        found, bad = _stdio_launch_offenders(path.read_text(encoding="utf-8"))
+        launches += found
+        offenders.extend(f"  {path.relative_to(REPO_ROOT)}: {cmd}" for cmd in bad)
+    # A positive control: if the detector stopped recognising the install
+    # commands, "no offenders" would mean nothing.
+    assert launches >= 5, f"only {launches} console-script launches found; detector is blind"
+    if offenders:
+        joined = "\n".join(offenders)
+        pytest.fail(
+            "These docs commands launch the mcp-unifi console script without setting "
+            "MCP_TRANSPORT. The default transport is streamable-http, which refuses to "
+            "start without MCP_UNIFI_AUTH_TOKENS, so a stdio client gets a dead server. "
+            "Add MCP_TRANSPORT=stdio.\n\n"
+            f"{joined}"
+        )
+
+
+def test_stdio_launch_detector_flags_a_missing_transport() -> None:
+    """Control for the test above: the detector must be able to fail."""
+    bad_shell = (
+        "```bash\nuvx --from git+https://github.com/pete-builds/mcp-unifi mcp-unifi\n```\n"
+        "```bash\npipx install git+https://github.com/pete-builds/mcp-unifi\nmcp-unifi\n```\n"
+        "```bash\nclaude mcp add --transport stdio unifi \\\n"
+        "  -- uvx --from git+https://github.com/pete-builds/mcp-unifi mcp-unifi\n```\n"
+    )
+    launches, offenders = _stdio_launch_offenders(bad_shell)
+    assert (launches, len(offenders)) == (3, 3)
+
+    bad_json = (
+        '```json\n{"mcpServers": {"unifi": {"command": "uvx", '
+        '"args": ["--from", "git+https://github.com/pete-builds/mcp-unifi", "mcp-unifi"], '
+        '"env": {"STUB_MODE": "true"}}}}\n```\n'
+    )
+    json_launches, json_offenders = _stdio_launch_offenders(bad_json)
+    assert (json_launches, len(json_offenders)) == (1, 1)
+
+    good = (
+        "```bash\nMCP_TRANSPORT=stdio uvx --from git+https://github.com/pete-builds/mcp-unifi"
+        " mcp-unifi\n```\n"
+        "```bash\nclaude mcp add --transport stdio unifi --env MCP_TRANSPORT=stdio \\\n"
+        "  -- uvx --from git+https://github.com/pete-builds/mcp-unifi mcp-unifi\n```\n"
+        '```json\n{"mcpServers": {"unifi": {"command": "uvx", '
+        '"args": ["--from", "git+https://github.com/pete-builds/mcp-unifi", "mcp-unifi"], '
+        '"env": {"MCP_TRANSPORT": "stdio"}}}}\n```\n'
+        "```bash\nmcp-unifi-replay audit.jsonl\nhelm install unifi mcp-unifi/mcp-unifi\n```\n"
+    )
+    assert _stdio_launch_offenders(good) == (3, [])
+
+
+# ---------------------------------------------------------------------------
+# Test 6: nothing tells a user to install the bare name "mcp-unifi" from PyPI
+# ---------------------------------------------------------------------------
+#
+# This project is not published on PyPI. The PyPI project named "mcp-unifi" is
+# an unrelated package by another author, so ``pip install mcp-unifi`` runs a
+# stranger's code. Every install command must name the git URL.
+
+_BARE_PYPI_INSTALL_RE = re.compile(
+    r"""(?:\b(?:pip3?|pipx|uv\s+pip|uv\s+tool)\s+install\s+(?:-\S+\s+)*
+          |\buvx\s+(?:-\S+\s+)*)
+        ['"]?mcp-unifi(?:\[[^\]]*\])?['"]?(?=[\s`.,;:)]|$)(?!\s*@)""",
+    re.VERBOSE,
+)
+
+
+def test_no_install_command_fetches_the_pypi_package_of_the_same_name() -> None:
+    """``pip install mcp-unifi`` and ``uvx mcp-unifi`` install someone else's code."""
+    offenders: list[str] = []
+    candidates = set(_user_facing_files())
+    candidates.update((REPO_ROOT / "docs").glob("*.md"))
+    # Source files carry user-facing install hints too (the tracing warning).
+    # Only the pip-family commands are checked there: a docstring may mention
+    # the console script by name.
+    source = set((REPO_ROOT / "src" / "mcp_unifi").rglob("*.py"))
+    for path in sorted(candidates | source):
+        if path in HISTORICAL_ALLOWLIST or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for match in _BARE_PYPI_INSTALL_RE.finditer(text):
+            if path in source and not match.group(0).lstrip().startswith(("pip", "uv pip")):
+                continue
+            line_start = text.rfind("\n", 0, match.start()) + 1
+            line = text[line_start : text.find("\n", match.end())]
+            offenders.append(f"  {path.relative_to(REPO_ROOT)}: {line.strip()[:160]}")
+    if offenders:
+        joined = "\n".join(offenders)
+        pytest.fail(
+            "These install commands name the bare package 'mcp-unifi', which on PyPI is "
+            "an unrelated project. Install from git instead, for example "
+            "'mcp-unifi[extra] @ git+https://github.com/pete-builds/mcp-unifi'.\n\n"
+            f"{joined}"
+        )
+
+
+def test_pypi_install_detector_flags_the_bare_name() -> None:
+    """Control for the test above: the pattern must match the bad forms only."""
+    bad = [
+        "pip install mcp-unifi",
+        "pip install 'mcp-unifi[otel]'",
+        "pip install mcp-unifi[otel]",
+        "pipx install mcp-unifi",
+        "uvx mcp-unifi",
+        "uv pip install -U mcp-unifi",
+        "``pip install mcp-unifi[otel]``, which",
+        "Install them with: pip install 'mcp-unifi[otel]'. The server",
+    ]
+    for text in bad:
+        assert _BARE_PYPI_INSTALL_RE.search(text), text
+    good = [
+        "pip install 'mcp-unifi[otel] @ git+https://github.com/pete-builds/mcp-unifi'",
+        "pipx install git+https://github.com/pete-builds/mcp-unifi",
+        "uvx --from git+https://github.com/pete-builds/mcp-unifi mcp-unifi",
+        "pip install -e .",
+        "helm install unifi mcp-unifi/mcp-unifi",
+    ]
+    for text in good:
+        assert not _BARE_PYPI_INSTALL_RE.search(text), text
+
+
+# ---------------------------------------------------------------------------
+# Test 7: every environment variable the server reads is on the config page
+# ---------------------------------------------------------------------------
+
+CONFIG_REFERENCE = REPO_ROOT / "docs" / "site" / "src" / "content" / "docs" / "reference"
+CONFIG_REFERENCE = CONFIG_REFERENCE / "configuration.md"
+
+# ``os.environ.get("X")`` / ``os.getenv("X")`` with a literal name, and the
+# ``ENV_FOO = "X"`` constants the audit and telemetry modules read through.
+_ENV_LITERAL_RE = re.compile(r"""os\.(?:environ\.get|getenv)\(\s*["']([A-Z][A-Z0-9_]+)["']""")
+_ENV_CONSTANT_RE = re.compile(
+    r"""^ENV_[A-Z_]+(?:\s*:\s*[\w\[\]]+)?\s*=\s*["']([A-Z][A-Z0-9_]+)["']""", re.M
+)
+
+
+def _env_vars_the_server_reads() -> set[str]:
+    """Environment variable names read by ``Settings`` plus the direct readers."""
+    names: set[str] = set()
+    for field_name, field in Settings.model_fields.items():
+        if field_name == "controllers":  # built from the others, not read from the env
+            continue
+        alias = field.validation_alias
+        choices = getattr(alias, "choices", None)
+        if choices:
+            names.update(str(c) for c in choices if str(c).isupper())
+        else:
+            names.add(field_name.upper())
+    for path in (REPO_ROOT / "src" / "mcp_unifi").rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        names.update(_ENV_LITERAL_RE.findall(text))
+        names.update(_ENV_CONSTANT_RE.findall(text))
+    return names
+
+
+def _undocumented(names: set[str], page: str) -> list[str]:
+    return sorted(n for n in names if f"`{n}`" not in page)
+
+
+def test_every_env_var_the_server_reads_is_on_the_configuration_page() -> None:
+    """A variable the code reads but ``reference/configuration.md`` omits is invisible.
+
+    The page had no ``UNIFI_OS_USERNAME`` and no ``MCP_UNIFI_OTEL_*`` for as long
+    as they existed. The names come from the ``Settings`` model and from the
+    modules that read ``os.environ`` directly, so adding a variable to the code
+    without documenting it fails here.
+    """
+    names = _env_vars_the_server_reads()
+    # Sanity: the enumeration must see the three groups it exists to cover.
+    for expected in ("UNIFI_OS_USERNAME", "MCP_UNIFI_OTEL_ENABLED", "MCP_UNIFI_AUDIT_SINK"):
+        assert expected in names, f"{expected} not enumerated; the scan is broken"
+    missing = _undocumented(names, CONFIG_REFERENCE.read_text(encoding="utf-8"))
+    if missing:
+        joined = "\n".join(f"  {n}" for n in missing)
+        pytest.fail(
+            "The server reads these environment variables but "
+            "docs/site/src/content/docs/reference/configuration.md does not list "
+            f"them (as `NAME`):\n\n{joined}"
+        )
+
+
+def test_env_var_coverage_check_can_fail() -> None:
+    """Control for the test above: dropping a variable from the page is caught."""
+    page = CONFIG_REFERENCE.read_text(encoding="utf-8")
+    names = _env_vars_the_server_reads()
+    assert _undocumented(names, page) == []
+    assert _undocumented(names, page.replace("`UNIFI_OS_USERNAME`", "")) == ["UNIFI_OS_USERNAME"]
+
+
+# ---------------------------------------------------------------------------
+# Test 8: a tool-call example passes arguments the tool actually takes
+# ---------------------------------------------------------------------------
+#
+# The Network reference showed ``audit_network_drift`` being called with
+# ``spec_path``. The tool takes ``spec_yaml`` and rejects anything else, so the
+# one worked example for drift auditing could not run. Two example shapes are
+# checked against the generated manifest: ``tool(arg=value, ...)`` on one line,
+# and ``{ "tool": "...", "args": { ... } }`` on one line.
+
+_CALL_EXAMPLE_RE = re.compile(r"\b([a-z][a-z0-9_]+)\(([^()]*)\)")
+_CALL_KWARG_RE = re.compile(r"(?:^|,)\s*([a-z_][a-z0-9_]*)\s*=")
+_JSON_EXAMPLE_RE = re.compile(r'"tool":\s*"([a-z0-9_]+)",\s*"args":\s*(\{.*\})\s*\}')
+
+
+def _tool_parameters() -> dict[str, set[str]]:
+    manifest = json.loads(MANIFEST_JSON_PATH.read_text(encoding="utf-8"))
+    return {
+        tool["name"]: set(tool["input_schema"].get("properties", {})) for tool in manifest["tools"]
+    }
+
+
+def _unknown_example_arguments(text: str, parameters: dict[str, set[str]]) -> tuple[int, list[str]]:
+    """Return (examples seen, offences) for the tool-call examples in ``text``."""
+    seen = 0
+    offences: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for name, arguments in _CALL_EXAMPLE_RE.findall(line):
+            if name not in parameters:
+                continue
+            seen += 1
+            offences.extend(
+                f"line {lineno}: {name}() takes no argument '{kwarg}'"
+                for kwarg in _CALL_KWARG_RE.findall(arguments)
+                if kwarg not in parameters[name]
+            )
+        match = _JSON_EXAMPLE_RE.search(line)
+        if match and match.group(1) in parameters:
+            seen += 1
+            name = match.group(1)
+            try:
+                supplied = json.loads(match.group(2))
+            except ValueError:
+                offences.append(f"line {lineno}: the args of the {name} example are not JSON")
+                continue
+            offences.extend(
+                f"line {lineno}: {name}() takes no argument '{key}'"
+                for key in supplied
+                if key not in parameters[name]
+            )
+    return seen, offences
+
+
+def test_tool_call_examples_use_arguments_the_tool_takes() -> None:
+    parameters = _tool_parameters()
+    total = 0
+    offenders: list[str] = []
+    for path in _user_facing_files():
+        if path.suffix not in {".md", ".mdx"}:
+            continue
+        seen, offences = _unknown_example_arguments(path.read_text(encoding="utf-8"), parameters)
+        total += seen
+        offenders.extend(f"  {path.relative_to(REPO_ROOT)}: {o}" for o in offences)
+    assert total > 100, f"only {total} tool-call examples found; the scan is broken"
+    if offenders:
+        joined = "\n".join(offenders)
+        pytest.fail(
+            "These examples pass an argument the tool does not take. A caller that "
+            "copies one gets a validation error. For a page under docs/.../tools/, "
+            "fix the tool's docstring and regenerate the manifest.\n\n"
+            f"{joined}"
+        )
+
+
+def test_tool_call_example_check_can_fail() -> None:
+    """Control for the test above, on the example that was wrong."""
+    parameters = _tool_parameters()
+    bad_json = '{ "tool": "audit_network_drift", "args": { "spec_path": "./network-spec.yml" } }'
+    assert _unknown_example_arguments(bad_json, parameters) == (
+        1,
+        ["line 1: audit_network_drift() takes no argument 'spec_path'"],
+    )
+    bad_call = 'Example: audit_network_drift(spec_path="./spec.yml", controller="default")'
+    assert _unknown_example_arguments(bad_call, parameters) == (
+        1,
+        ["line 1: audit_network_drift() takes no argument 'spec_path'"],
+    )
+    good = (
+        '{ "tool": "audit_network_drift", "args": { "spec_yaml": "networks: []" } }\n'
+        'Example: audit_network_drift(spec_yaml="networks: []", controller="default")\n'
+        "an unrelated call such as print(x=1) is ignored\n"
+    )
+    assert _unknown_example_arguments(good, parameters) == (2, [])
+
+
+# ---------------------------------------------------------------------------
+# Test 9: install instructions use this checkout, not the original package
+# ---------------------------------------------------------------------------
+#
+# This fork publishes no package or image. An install command copied from the
+# original project would run code without the fork's write controls, so every
+# launch names the reviewed checkout and every image is a local build of the
+# version in pyproject.toml.
+
+REVIEWED_CHECKOUT = "/absolute/path/to/reviewed/mcp-unifi"
+_LOCAL_IMAGE_RE = re.compile(r"(?<![\w/.-])mcp-unifi:(\d+\.\d+\.\d+)")
+_ORIGINAL_PACKAGE_RE = re.compile(
+    r"(?:git\+https://github\.com|ghcr\.io)/pete-builds/mcp-unifi"
+    r"|https://pete-builds\.github\.io/mcp-unifi/(?=[ \n]|$)"
+)
+
+
+def _pyproject_version() -> str:
+    text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    match = re.search(r'^version = "([^"]+)"', text, re.M)
+    assert match, "pyproject.toml has no version line"
+    return match.group(1)
+
+
+def _stale_images(text: str, version: str) -> tuple[int, list[str]]:
+    """Count ``mcp-unifi:X.Y.Z`` tags in ``text`` and list those not on ``version``."""
+    tags = _LOCAL_IMAGE_RE.findall(text)
+    return len(tags), [tag for tag in tags if tag != version]
+
+
+def test_readme_opens_with_the_forks_own_install() -> None:
+    text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    headings = re.findall(r"^## (.+)$", text, re.M)
+    assert headings and headings[0] == "Install and operate this fork", headings[:3]
+    section = text.split(f"## {headings[0]}", 1)[1].split("\n## ", 1)[0]
+    assert "--require-hashes -r requirements-build.lock -r requirements.lock" in section
+    assert "docs/hardening-operations.md" in section
+
+
+def test_docs_never_install_the_original_package() -> None:
+    offenders = [
+        f"{path.relative_to(REPO_ROOT)}: {match.group(0)}"
+        for path in _user_facing_files()
+        for match in _ORIGINAL_PACKAGE_RE.finditer(path.read_text(encoding="utf-8"))
+    ]
+    assert not offenders, "\n".join(offenders)
+    assert _ORIGINAL_PACKAGE_RE.search("docker run ghcr.io/pete-builds/mcp-unifi:latest")
+
+
+def test_local_image_tags_name_the_current_version() -> None:
+    version = _pyproject_version()
+    total = 0
+    offenders: list[str] = []
+    for path in [*_user_facing_files(), REPO_ROOT / "docs" / "hardening-operations.md"]:
+        found, stale = _stale_images(path.read_text(encoding="utf-8"), version)
+        total += found
+        offenders += [f"{path.relative_to(REPO_ROOT)}: {tag}" for tag in stale]
+    assert total >= 8, f"only {total} local image tag(s) found; detector is blind"
+    assert not offenders, f"image tags other than {version}: {offenders}"
+    assert _stale_images("docker build -t mcp-unifi:0.1.2 .", "1.2.3") == (1, ["0.1.2"])
+
+
+# ---------------------------------------------------------------------------
+# Test 10: coverage is not quoted as a number that nothing updates
+# ---------------------------------------------------------------------------
+#
+# The README badge said 91% long after the measured figure had moved. A badge
+# or sentence may state the floor CI enforces, because that is one line in
+# ci.yml and this test reads it.
+
+_COVERAGE_CLAIM_RE = re.compile(
+    r"coverage[-_ :]*(?:is |of |at |below )?(\d{2,3}(?:\.\d+)?)\s*(?:%25|%)"
+    r"|(\d{2,3}(?:\.\d+)?)\s*%\s+(?:\w+\s+)?coverage",
+    re.IGNORECASE,
+)
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+
+
+def _coverage_floor() -> str:
+    match = re.search(r"--cov-fail-under=(\d+)", CI_WORKFLOW.read_text(encoding="utf-8"))
+    assert match, "ci.yml no longer sets --cov-fail-under"
+    return match.group(1)
+
+
+def _wrong_coverage_claims(text: str, floor: str) -> list[str]:
+    claims = [a or b for a, b in _COVERAGE_CLAIM_RE.findall(text)]
+    return [c for c in claims if c != floor]
+
+
+def test_coverage_claims_match_the_enforced_floor() -> None:
+    floor = _coverage_floor()
+    offenders = [
+        f"{path.relative_to(REPO_ROOT)}: {claim}%"
+        for path in _user_facing_files()
+        for claim in _wrong_coverage_claims(path.read_text(encoding="utf-8"), floor)
+    ]
+    assert not offenders, f"coverage quoted other than the CI floor ({floor}%): {offenders}"
+
+
+def test_coverage_claim_check_can_fail() -> None:
+    badge = "[![Coverage](https://img.shields.io/badge/coverage-91%25-green)](x)"
+    assert _wrong_coverage_claims(badge, "80") == ["91"]
+    assert _wrong_coverage_claims("measured at 93.22% test coverage", "80") == ["93.22"]
+    assert _wrong_coverage_claims("CI fails below 80% coverage.", "80") == []
+
+
+# ---------------------------------------------------------------------------
+# Test 11: CONTRIBUTING names files that exist and the commands CI runs
+# ---------------------------------------------------------------------------
+
+CONTRIBUTING = REPO_ROOT / "CONTRIBUTING.md"
+_REPO_PATH_RE = re.compile(r"`((?:tests|src|scripts|docs|charts|evals)/[\w./-]+)`")
+
+
+def _missing_repo_paths(text: str) -> list[str]:
+    return [p for p in _REPO_PATH_RE.findall(text) if not (REPO_ROOT / p).exists()]
+
+
+def test_contributing_names_paths_that_exist() -> None:
+    text = CONTRIBUTING.read_text(encoding="utf-8")
+    assert _REPO_PATH_RE.search(text), "no repository paths found; the scan is broken"
+    assert _missing_repo_paths(text) == []
+    assert _missing_repo_paths("see `tests/property/`") == ["tests/property/"]
+
+
+def test_contributing_lint_commands_match_ci() -> None:
+    """A contributor who runs these must see what CI will see."""
+    ci = CI_WORKFLOW.read_text(encoding="utf-8")
+    commands = re.findall(r"run: ((?:ruff check|ruff format|mypy) .+)", ci)
+    assert len(commands) == 3, commands
+    documented = [
+        line
+        for _, block in _code_blocks(CONTRIBUTING.read_text(encoding="utf-8"))
+        for line in block.splitlines()
+    ]
+    missing = [c for c in commands if c.strip() not in documented]
+    assert not missing, f"CONTRIBUTING.md does not show CI's commands: {missing}"
+
+
+# ---------------------------------------------------------------------------
+# Test 12: multi-line "// Tool: name" examples are accepted by the tool
+# ---------------------------------------------------------------------------
+#
+# The Network reference had two of these with invented argument names and
+# required arguments left out. Test 8 reads one-line examples only.
+
+_TOOL_COMMENT_RE = re.compile(r"^//\s*Tool:\s*([a-z0-9_]+)\s*\n(.*)$", re.S)
+
+
+def _comment_example_offences(text: str) -> tuple[int, list[str]]:
+    manifest = json.loads(MANIFEST_JSON_PATH.read_text(encoding="utf-8"))
+    schemas = {tool["name"]: tool["input_schema"] for tool in manifest["tools"]}
+    seen = 0
+    offences: list[str] = []
+    for _, block in _code_blocks(text):
+        match = _TOOL_COMMENT_RE.match(block.strip())
+        if not match:
+            continue
+        seen += 1
+        name, body = match.groups()
+        if name not in schemas:
+            offences.append(f"no tool named {name}")
+            continue
+        supplied = set(json.loads(body))
+        offences += [
+            f"{name}() takes no argument '{key}'"
+            for key in sorted(supplied - set(schemas[name].get("properties", {})))
+        ]
+        offences += [
+            f"{name}() needs '{key}'"
+            for key in sorted(set(schemas[name].get("required", [])) - supplied)
+        ]
+    return seen, offences
+
+
+def test_tool_comment_examples_fit_the_schema() -> None:
+    total = 0
+    offenders: list[str] = []
+    for path in _user_facing_files():
+        seen, offences = _comment_example_offences(path.read_text(encoding="utf-8"))
+        total += seen
+        offenders += [f"{path.relative_to(REPO_ROOT)}: {o}" for o in offences]
+    assert total >= 3, f"only {total} examples found; the scan is broken"
+    assert not offenders, "\n".join(offenders)
+
+
+def test_tool_comment_example_check_can_fail() -> None:
+    text = '```jsonc\n// Tool: block_client\n{ "hostname": "nas" }\n```\n'
+    assert _comment_example_offences(text) == (
+        1,
+        ["block_client() takes no argument 'hostname'", "block_client() needs 'mac'"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Test 13: a client config runs the reviewed checkout, read-only on a real gateway
+# ---------------------------------------------------------------------------
+#
+# Covers JSON, TOML (Codex) and ``... mcp add`` commands. install/ pages are
+# out of scope here: they explain other forms in prose.
+
+INSTALL_PAGES = REPO_ROOT / "docs" / "site" / "src" / "content" / "docs" / "install"
+_MCP_ADD_ENV_RE = re.compile(r"--env\s+([A-Z_]+)=(\S+)")
+
+
+def _client_snippets(text: str) -> list[tuple[str, dict[str, str]]]:
+    """Return ``(launch, env)`` for each stdio client config in ``text``."""
+    found: list[tuple[str, dict[str, str]]] = []
+    for lang, block in _code_blocks(text):
+        entries: list[dict[str, object]] = []
+        if lang == "json":
+            entries = _client_config_launches(block)
+        elif lang == "toml":
+            servers = tomllib.loads(block).get("mcp_servers", {})
+            entries = [e for e in servers.values() if e.get("command") == "uvx"]
+        for entry in entries:
+            env = entry.get("env")
+            found.append((json.dumps(entry["args"]), dict(env) if isinstance(env, dict) else {}))
+        if lang in _SHELL_LANGS:
+            found += [
+                (command, dict(_MCP_ADD_ENV_RE.findall(command)))
+                for command in _shell_commands(block)
+                if " mcp add " in command and " uvx " in command
+            ]
+    return found
+
+
+def _unsafe_snippets(text: str) -> list[str]:
+    offences: list[str] = []
+    for launch, env in _client_snippets(text):
+        if REVIEWED_CHECKOUT not in launch:
+            offences.append(f"not the reviewed checkout: {launch[:120]}")
+        if env.get("MCP_TRANSPORT") != "stdio":
+            offences.append(f"MCP_TRANSPORT is not stdio: {launch[:120]}")
+        if env.get("STUB_MODE") != "true" and env.get("MCP_UNIFI_READONLY") != "true":
+            offences.append(f"can write to a real gateway: {launch[:120]}")
+    return offences
+
+
+def test_client_snippets_use_the_checkout_and_start_read_only() -> None:
+    total = 0
+    offenders: list[str] = []
+    for path in _user_facing_files():
+        if INSTALL_PAGES in path.parents or path.suffix not in {".md", ".mdx"}:
+            continue
+        text = path.read_text(encoding="utf-8")
+        total += len(_client_snippets(text))
+        offenders += [f"{path.relative_to(REPO_ROOT)}: {o}" for o in _unsafe_snippets(text)]
+    assert total >= 5, f"only {total} client snippets found; the scan is broken"
+    assert not offenders, "\n".join(offenders)
+
+
+def test_client_snippet_check_can_fail() -> None:
+    url = "git+https://github.com/pete-builds/mcp-unifi"
+    toml = (
+        f'```toml\n[mcp_servers.unifi]\ncommand = "uvx"\nargs = ["--from", "{url}", "mcp-unifi"]\n'
+        '[mcp_servers.unifi.env]\nMCP_TRANSPORT = "stdio"\nSTUB_MODE = "false"\n```\n'
+    )
+    assert [o.split(":")[0] for o in _unsafe_snippets(toml)] == [
+        "not the reviewed checkout",
+        "can write to a real gateway",
+    ]
+    shell = (
+        "```bash\ncodex mcp add unifi --env MCP_TRANSPORT=stdio --env STUB_MODE=true \\\n"
+        f"  -- uvx --from {REVIEWED_CHECKOUT} mcp-unifi\n```\n"
+    )
+    assert len(_client_snippets(shell)) == 1
+    assert _unsafe_snippets(shell) == []
+
+
+# ---------------------------------------------------------------------------
+# Test 14: the troubleshooting page quotes messages the server really emits
+# ---------------------------------------------------------------------------
+
+SITE_DOCS = REPO_ROOT / "docs" / "site" / "src" / "content" / "docs"
+# Raised by the MCP SDK, not by this repository.
+_SDK_MESSAGES = frozenset({"Session not found"})
+# Values the server fills in, which the page shows as a reader sees them.
+_FILLED_IN_RE = re.compile(r"^(?:UniFi|Protect|create_firewall_rule)\b|\bGET\b|\b401\b|<[^>]*>")
+
+
+def _source_strings() -> str:
+    """Every string in ``src`` but docstrings, adjacent parts joined, f-string fields as ``<>``."""
+    parts: list[str] = []
+    for path in (REPO_ROOT / "src" / "mcp_unifi").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        docstrings = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
+        for node in ast.walk(tree):
+            if id(node) in docstrings:
+                continue
+            if isinstance(node, ast.JoinedStr):
+                parts.append(
+                    "".join(
+                        str(v.value) if isinstance(v, ast.Constant) else "<>" for v in node.values
+                    )
+                )
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                parts.append(node.value)
+    return "\n".join(parts)
+
+
+def _unknown_messages(text: str, source: str) -> tuple[int, list[str]]:
+    """Check each fixed run of words (between placeholders) against the source."""
+    quoted = [b.strip() for lang, b in _code_blocks(text) if lang == "text"]
+    unknown = [
+        message
+        for message in quoted
+        if message not in _SDK_MESSAGES
+        and not all(
+            run.strip() in source for run in _FILLED_IN_RE.split(message) if len(run.strip()) > 3
+        )
+    ]
+    return len(quoted), unknown
+
+
+def test_troubleshooting_quotes_real_messages() -> None:
+    page = (SITE_DOCS / "guides" / "troubleshooting.md").read_text(encoding="utf-8")
+    seen, unknown = _unknown_messages(page, _source_strings())
+    assert seen >= 10, f"only {seen} quoted messages found; the scan is broken"
+    assert not unknown, f"no such message in src: {unknown}"
+
+
+def test_troubleshooting_message_check_can_fail() -> None:
+    text = "```text\nThe gateway is on fire: <reason>\n```\n"
+    assert _unknown_messages(text, _source_strings()) == (1, ["The gateway is on fire: <reason>"])
+
+
+# ---------------------------------------------------------------------------
+# Test 15: links to the docs site resolve, and every page is in the sidebar
+# ---------------------------------------------------------------------------
+
+_SITE_LINK_RE = re.compile(
+    r"(?:\]\(|link: )(?:https://pete-builds\.github\.io)?/mcp-unifi(/[^)\s#]*)(#[\w-]+)?"
+)
+
+
+def _page_for(route: str) -> Path | None:
+    slug = route.strip("/") or "index"
+    for candidate in (f"{slug}.md", f"{slug}.mdx", f"{slug}/index.md", f"{slug}/index.mdx"):
+        if (SITE_DOCS / candidate).is_file():
+            return SITE_DOCS / candidate
+    return None
+
+
+def _anchors(page: Path) -> set[str]:
+    """Heading ids as Starlight makes them: lower case, punctuation dropped."""
+    headings = re.findall(r"^#{2,6} (.+)$", page.read_text(encoding="utf-8"), re.M)
+    return {
+        "#" + re.sub(r"[^\w\- ]", "", h.replace("`", "").lower()).strip().replace(" ", "-")
+        for h in headings
+    }
+
+
+def _dead_site_links(text: str) -> tuple[int, list[str]]:
+    links = _SITE_LINK_RE.findall(text)
+    dead: list[str] = []
+    for route, anchor in links:
+        if route.endswith((".yaml", ".tgz")):
+            continue
+        page = _page_for(route)
+        if page is None or (anchor and anchor not in _anchors(page)):
+            dead.append(route + anchor)
+    return len(links), dead
+
+
+def test_docs_site_links_resolve() -> None:
+    total = 0
+    offenders: list[str] = []
+    for path in _user_facing_files():
+        seen, dead = _dead_site_links(path.read_text(encoding="utf-8"))
+        total += seen
+        offenders += [f"{path.relative_to(REPO_ROOT)}: {d}" for d in dead]
+    assert total > 50, f"only {total} site links found; the scan is broken"
+    assert not offenders, "\n".join(offenders)
+    assert _dead_site_links("[a](/mcp-unifi/nope/) [b](/mcp-unifi/guides/auth/#nope)")[1] == [
+        "/nope/",
+        "/guides/auth/#nope",
+    ]
+
+
+def test_every_guide_page_is_in_the_sidebar() -> None:
+    """A page nobody links from the sidebar is a page nobody finds."""
+    sidebar = (REPO_ROOT / "docs" / "site" / "astro.config.mjs").read_text(encoding="utf-8")
+    pages = [p for d in ("guides", "recipes", "reference") for p in (SITE_DOCS / d).glob("*.md")]
+    assert len(pages) > 10
+    missing = [p.name for p in pages if f"'/{p.parent.name}/{p.stem}/'" not in sidebar]
+    assert not missing, f"not in the sidebar: {missing}"
+
+
+# ---------------------------------------------------------------------------
+# Test 16: claims that were false stay out
+# ---------------------------------------------------------------------------
+#
+# Each phrase was on a public page and was checked against the code: two
+# changing tools have no dry_run, one tool takes no controller, the "twelve"
+# list had grown, and no Smithery listing was found.
+
+_FALSE_CLAIMS = (
+    r"every (?:destructive|mutating) (?:tool|op)\b[^.]{0,40}dry_run",
+    r"dry_run[^.]{0,20} on every (?:destructive|mutating)",
+    r"every tool accepts an optional `controller",
+    r"\b(?:twelve|\d+) mutating tools",
+    r"smithery \(registered\)",
+    r"never a moment where the docs",
+    r"code and docs can't diverge",
+    r"other unifi mcp servers don't",
+    r"competing unifi mcp servers",
+    r"no username/password storage",
+    r"failure:?\*{0,2} nothing was changed",
+)
+
+
+def _false_claims(text: str) -> list[str]:
+    flat = re.sub(r"\s+", " ", text)
+    return [p for p in _FALSE_CLAIMS if re.search(p, flat, re.IGNORECASE)]
+
+
+def test_known_false_claims_do_not_return() -> None:
+    offenders = [
+        f"{path.relative_to(REPO_ROOT)}: {claim}"
+        for path in _user_facing_files()
+        if path.name not in {"access.md", "protect.md"}  # true there: every tool takes controller
+        for claim in _false_claims(path.read_text(encoding="utf-8"))
+    ]
+    assert not offenders, "\n".join(offenders)
+
+
+def test_false_claim_check_can_fail() -> None:
+    assert _false_claims("Every destructive tool\naccepts `dry_run=True`") == [_FALSE_CLAIMS[0]]
+    assert _false_claims("Twelve mutating tools carry") == [_FALSE_CLAIMS[3]]
+
+
+def test_protect_and_access_pages_list_every_tool() -> None:
+    """These two pages carry full tool tables, so a new tool must reach them."""
+    for module in ("protect", "access"):
+        package = REPO_ROOT / "src" / "mcp_unifi" / "modules" / module
+        source = "".join(p.read_text(encoding="utf-8") for p in sorted(package.rglob("*.py")))
+        names = re.findall(r'@audited\(\s*"([a-z0-9_]+)"', source)
+        assert len(names) > 5, f"no {module} tools found; the scan is broken"
+        page = (SITE_DOCS / "reference" / f"{module}.md").read_text(encoding="utf-8")
+        missing = [n for n in names if f"`{n}`" not in page]
+        assert not missing, f"reference/{module}.md omits {missing}"
+
+
+def test_documented_refusal_reasons_match_the_code() -> None:
+    """Every ``denied_by`` value the server writes is on both reference pages."""
+    source = "".join(p.read_text("utf-8") for p in (REPO_ROOT / "src/mcp_unifi").rglob("*.py"))
+    reasons = set(re.findall(r'\bdenied_by(?:_[a-z]+)?\s*=\s*"([a-z]+)"', source, re.IGNORECASE))
+    assert {"readonly", "scope", "policy"} <= reasons, f"the scan is broken: {reasons}"
+    guide = (SITE_DOCS / "guides" / "dry-run-audit.md").read_text(encoding="utf-8")
+    operations = (REPO_ROOT / "docs" / "operations.md").read_text(encoding="utf-8")
+    row = next(line for line in operations.splitlines() if "`mcp.tool.denied_by`" in line)
+    assert [r for r in sorted(reasons) if f'`"{r}"`' not in guide] == []
+    assert [r for r in sorted(reasons) if f"`{r}`" not in row] == []
 
 
 # ---------------------------------------------------------------------------
