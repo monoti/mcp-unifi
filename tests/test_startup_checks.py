@@ -19,6 +19,7 @@ test can tell "refused to start" from "started" without binding a port.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -140,6 +141,9 @@ def test_writable_audit_path_reports_writable(
     run_main()
     assert audit.sink_status() == {"sink": "file", "writable": True}
     assert not [r for r in caplog.records if r.name == "mcp_unifi.audit"]
+    # The check creates the file, so it must create it as private as the sink needs.
+    path = Path(os.environ[audit.ENV_PATH])
+    assert path.stat().st_mode & 0o077 == 0
 
 
 def test_health_reports_an_unwritable_audit_log_without_failing(

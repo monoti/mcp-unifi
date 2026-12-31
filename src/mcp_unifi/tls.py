@@ -8,8 +8,9 @@ the Subject Alternative Name lists ``unifi.local``, ``localhost`` and the
 loopback addresses only, never the LAN address the server actually connects
 to. So ordinary TLS verification cannot succeed against such a console even
 with the certificate trusted: hostname matching fails before the chain is
-considered. That is why ``verify_ssl`` defaults to ``false`` (ADR 0003) and
-why the accepted cost there is a LAN man-in-the-middle on the API key.
+considered. The original project turned ``verify_ssl`` off by default for that
+reason (ADR 0003) and accepted a LAN man-in-the-middle on the API key. This fork
+keeps it on, so a pin is the normal way to connect to such a console.
 
 Pinning removes the trade-off instead of picking a side of it. The operator
 fetches the console's certificate once, out of band, with
