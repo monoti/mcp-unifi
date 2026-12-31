@@ -19,7 +19,11 @@ from typing import Any, Protocol, runtime_checkable
 
 from mcp_unifi.clients.access import AccessClient
 from mcp_unifi.clients.access_stubs import AccessStubState
-from mcp_unifi.clients.errors import DiagnosticError, mark_accepted_but_unread
+from mcp_unifi.clients.errors import (
+    DiagnosticError,
+    mark_accepted_but_unread,
+    mark_outcome_unknown,
+)
 from mcp_unifi.clients.integration import IntegrationWrites, WriteApi, ZoneFirewallState
 from mcp_unifi.clients.mac import normalize_mac, same_mac
 from mcp_unifi.clients.protect import ProtectClient
@@ -1115,7 +1119,7 @@ class ProtectRealBackend:
                 f"{', '.join(missed)} as requested, so the change is not confirmed. This "
                 f"Protect version may not support it. Check the camera in the Protect app."
             )
-            error.outcome_unknown = True
+            mark_outcome_unknown(error)
             raise error
         return record
 

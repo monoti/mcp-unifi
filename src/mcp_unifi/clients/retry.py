@@ -30,7 +30,7 @@ from typing import Any
 import httpx
 
 from mcp_unifi import tls
-from mcp_unifi.clients.errors import OUTCOME_UNKNOWN_ADVICE
+from mcp_unifi.clients.errors import OUTCOME_UNKNOWN_ADVICE, mark_outcome_unknown
 
 # The only HTTP method whose 5xx responses are safe to replay: an idempotent
 # read. Writes go through the dry-run/confirm/rollback path and are never
@@ -66,9 +66,7 @@ def _outcome_unknown(
         f"{service} {method} failed after the request was sent, and was not retried "
         f"({type(exc).__name__})." + OUTCOME_UNKNOWN_ADVICE
     )
-    # Every client's error class takes it: UniFiError declares the attribute,
-    # and the Protect and Access errors are plain exceptions.
-    err.outcome_unknown = True  # type: ignore[attr-defined]
+    mark_outcome_unknown(err)
     return err
 
 

@@ -585,7 +585,10 @@ def audited(
                             approved_by=approved_by,
                         )
                     )
-                    _settle(operation, "success" if failure is None else "error", cancelled)
+                    # Also on success: a tool can report one timed-out item
+                    # inside a result that is otherwise good (update_clients).
+                    outcome = "success" if failure is None else "error"
+                    _settle(operation, "uncertain" if operation.uncertain else outcome, cancelled)
                     settled = True
                     if cancelled is not None:
                         raise cancelled
