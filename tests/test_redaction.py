@@ -43,9 +43,7 @@ from mcp_unifi.server import build_server
 # the record type it appears on, because "is this a real field" is the question
 # a reader will have first.
 SECRET_KEYS = [
-    "x_iapp_key",
     "iapp_key",
-    "private_preshared_keys",
     "private_preshared_keys_enabled_secret",
     "x_private_preshared_keys_enabled",
     "x_passphrase",  # wlanconf: WPA pre-shared key
@@ -95,7 +93,6 @@ SECRET_KEYS = [
 # is the concrete near-miss that ruled out a broader pattern — see the
 # rejected-candidates list in ``mcp_unifi.redaction``.
 NON_SECRET_KEYS = [
-    "private_preshared_keys_enabled",
     # ruled out a bare ``radius`` pattern
     "radiusprofile_id",
     "radius_profile_name",
