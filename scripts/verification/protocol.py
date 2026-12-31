@@ -30,7 +30,7 @@ async def check_reads(client: Client, *, scoped: bool = False) -> dict[str, int]
     refused = await client.call_tool(
         "block_client", {"mac": "aa:bb:cc:00:00:01"}, raise_on_error=False
     )
-    assert "error" in json.dumps(refused.data).lower(), "direct hidden write was not refused"
+    assert refused.is_error, "direct hidden write was not refused"
     clients = await client.call_tool("list_clients")
     assert clients.data == clients_before.data, "refused write changed state"
     return {"listed_tools": len(tools), "read_calls": len(expected), "refused_writes": 1}

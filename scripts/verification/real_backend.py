@@ -237,10 +237,7 @@ async def check_http(scratch, env, config, cert, key, controller):
                     deletion = {"wlan_id": "synthetic-wlan"}
                     preview = await alice.call_tool("delete_wlan", deletion)
                     assert not denied(preview)
-                    data = (
-                        json.loads(preview.data) if isinstance(preview.data, str) else preview.data
-                    )
-                    token = data["token"]
+                    token = json.loads(preview.content[0].text)["token"]
                     await approve(scratch, env, "alice", "delete_wlan", deletion)
                     stolen = await bob.call_tool(
                         "confirm_destructive_action", {"token": token}, raise_on_error=False

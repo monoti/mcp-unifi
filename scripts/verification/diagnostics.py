@@ -6,9 +6,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(sys.argv[1]) / "src"))
 
-from mcp_unifi.audit import AuditLog
+from mcp_unifi.audit import AuditLog, set_audit_log
 from mcp_unifi.clients.errors import UniFiError, safe_error
 from mcp_unifi.logging_setup import JsonFormatter, SafeTextFormatter
+from mcp_unifi.modules._audit import audited
 
 SENTINEL = "synthetic-diagnostics-only-83d80c"
 
@@ -46,8 +47,17 @@ async def probe():
             flags[f"{name}_chained_contains_secret"] = SENTINEL in formatter.format(record)
     flags["unexpected_domain_error_contains_secret"] = SENTINEL in safe_error(UniFiError(SENTINEL))
     sink = MemorySink()
-    audit = AuditLog(sink)
-    await audit.emit("default", "synthetic", {}, None, False, 0, error=SENTINEL)
+    set_audit_log(AuditLog(sink))
+
+    @audited("diagnostics_probe", mutates=False, risk="low")
+    async def failing_tool():
+        raise RuntimeError(SENTINEL)
+
+    try:
+        await failing_tool()
+    except RuntimeError:
+        pass
+    assert len(sink.events) == 1 and sink.events[0].success is False
     flags["audit_error_contains_secret"] = SENTINEL in sink.events[0].to_json()
     print(json.dumps(flags, indent=2, sort_keys=True))
     assert not any(flags.values()), "A diagnostics path exposed the synthetic secret"
