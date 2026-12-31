@@ -145,6 +145,7 @@ def test_mismatches_reports_each_kind_of_drift(
 #: updates the SHA and the version in the comment together. publish-mcp.yml is disabled
 #: in this fork and uses no action.
 SHA_PINNED_WORKFLOWS = (
+    "agent-evals.yml",
     "assertion-guard.yml",
     "ci.yml",
     "dependabot-auto-merge.yml",
