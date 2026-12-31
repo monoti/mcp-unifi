@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from collections.abc import AsyncIterator
 from contextlib import closing
 from importlib.metadata import PackageNotFoundError
@@ -94,6 +95,9 @@ def _ttl_phrase(seconds: float) -> str:
         return f"{minutes} minute" if minutes == 1 else f"{minutes} minutes"
     return f"{whole} seconds"
 
+
+#: The least time between two audit records written by ``/ready``.
+READINESS_WRITE_SECONDS = 60.0
 
 #: Sent once per session in the ``initialize`` result, so every byte is paid
 #: by every agent that connects: keep it short, and keep it true. Each claim
@@ -254,10 +258,24 @@ def build_server(
             body["audit"] = {**audit_state, **audit.runtime_status()}
         return JSONResponse(body)
 
+    last_probe: tuple[audit.AuditLog, float] | None = None
+
     @mcp.custom_route("/ready", methods=["GET"])
     async def ready(_request: Request) -> JSONResponse:
+        nonlocal last_probe
         log = audit.get_audit_log()
-        await log.emit("local", "readiness", {}, None, True, 0)
+        now = time.monotonic()
+        # This route needs no token, and each record is an fsync and a line in
+        # the audit log, so callers cannot make it write as often as they ask.
+        # A sink that fails in between shows at once: any failed record, from
+        # any call, makes the log unhealthy.
+        if (
+            last_probe is None
+            or last_probe[0] is not log
+            or now - last_probe[1] >= READINESS_WRITE_SECONDS
+        ):
+            last_probe = (log, now)
+            await log.emit("local", "readiness", {}, None, True, 0)
         authority = registry.authority
         healthy = log.healthy and authority is not None and authority.healthy
         if healthy and not settings.stub_mode and not settings.readonly:
