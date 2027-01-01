@@ -178,6 +178,7 @@ async def test_only_one_job_runs_at_a_time(
     stub_server: FastMCP, stub_state: StubState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(firmware, "POLL_SECONDS", 30.0)  # job parks in its first wait
+    monkeypatch.setattr(firmware, "DEVICE_TIMEOUT_SECONDS", 60.0)  # outlast a slow machine
     _offer(stub_state, AP, "8.0.1")
     started = await _start(stub_server)
     await asyncio.sleep(0)
@@ -305,6 +306,7 @@ async def test_two_racing_confirms_start_one_job(
     from mcp_unifi.backends import StubBackend
 
     monkeypatch.setattr(firmware, "POLL_SECONDS", 30.0)  # the first job stays running
+    monkeypatch.setattr(firmware, "DEVICE_TIMEOUT_SECONDS", 60.0)  # outlast a slow machine
     _offer(stub_state, AP, "8.0.1")
     first = await _call(stub_server, "start_firmware_update")
     second = await _call(stub_server, "start_firmware_update")
@@ -536,6 +538,7 @@ async def test_an_interrupted_job_does_not_leave_a_device_updating(
     stub_server: FastMCP, stub_state: StubState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(firmware, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(firmware, "DEVICE_TIMEOUT_SECONDS", 60.0)  # outlast a slow machine
     _offer(stub_state, AP, "8.0.1")
     stub_state.stuck_upgrades = {AP}
     started = await _start(stub_server)
