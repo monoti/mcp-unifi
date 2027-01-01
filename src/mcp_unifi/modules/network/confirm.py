@@ -101,6 +101,7 @@ def register(mcp: FastMCP, settings: Settings, _registry: ControllerRegistry) ->
                 OPERATION.reset(context_token)
                 if confirmation is not None and pending.intent is not None:
                     confirmation.attempts.update(pending.intent.attempts)
+                    confirmation.uncertain |= pending.intent.uncertain
         except UniFiError as exc:
             logger.exception(
                 "confirm_destructive_action failed",

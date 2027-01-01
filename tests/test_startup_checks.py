@@ -141,6 +141,9 @@ def test_writable_audit_path_reports_writable(
     run_main()
     assert audit.sink_status() == {"sink": "file", "writable": True}
     assert not [r for r in caplog.records if r.name == "mcp_unifi.audit"]
+    # The check creates the file, so it must create it as private as the sink needs.
+    path = Path(os.environ[audit.ENV_PATH])
+    assert path.stat().st_mode & 0o077 == 0
 
 
 def test_the_audit_file_opens_on_a_system_without_nofollow(

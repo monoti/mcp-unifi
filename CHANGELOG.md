@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A malformed `spec_yaml` is reported by line and column. The parser's message quoted the document, which can hold a passphrase.
+- `/ready` writes at most one audit record a minute. It needs no token, and each probe wrote and synced a record before.
+- A write that timed out is journaled as `uncertain`, not `error`. The controller may have applied it, so check before you approve the change again.
 - The server starts on Windows. It opened its audit file with a flag that Windows does not have. The owner-only check on that file applies to Linux and macOS, so keep the file in a private folder on Windows.
 - **A cancelled recorder of unanswered approval questions starts again by itself (#292).** With `MCP_UNIFI_APPROVAL=elicit`, a background task writes an audit record for each question nobody answers. If that task was cancelled while the server kept running, the records waited until the next tool call. It now tries again after 30 seconds.
 

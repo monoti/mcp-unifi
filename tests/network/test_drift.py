@@ -314,6 +314,17 @@ async def test_drift_malformed_yaml(stub_server: FastMCP) -> None:
     assert "malformed spec_yaml" in result["error"]
 
 
+async def test_drift_malformed_yaml_never_quotes_the_document(stub_server: FastMCP) -> None:
+    """PyYAML quotes the line it stopped at, and its problem text can name an alias."""
+    for bad in (
+        'wlans:\n  - name: a\n    x_passphrase: "synthetic-secret\n',
+        "wlans:\n  - name: a\n    x_passphrase: *synthetic-secret\n",
+    ):
+        result = await _call(stub_server, "audit_network_drift", {"spec_yaml": bad})
+        assert "malformed spec_yaml: not valid YAML at line" in result["error"]
+        assert "synthetic-secret" not in result["error"]
+
+
 async def test_drift_non_mapping_top_level(stub_server: FastMCP) -> None:
     bad = "- just: a list"
     result = await _call(stub_server, "audit_network_drift", {"spec_yaml": bad})

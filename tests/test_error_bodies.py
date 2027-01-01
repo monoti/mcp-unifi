@@ -10,6 +10,8 @@ own; neither is worth 300 characters of an agent's context.
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 import httpx
 import pytest
@@ -101,3 +103,21 @@ async def test_the_request_path_actually_uses_the_helper():
 
     assert "<html>" not in str(caught.value)
     assert "text/html" in str(caught.value)
+
+
+def test_the_package_never_raises_a_bare_unifi_error() -> None:
+    """``safe_error`` shows only :class:`DiagnosticError` text.
+
+    Code merged from the original project raises ``UniFiError``. It would still
+    work here, but its message would reach the caller as "Operation failed".
+    """
+    package = Path(__file__).resolve().parent.parent / "src" / "mcp_unifi"
+    bare = re.compile(r"raise UniFiError\(|error_cls=UniFiError\b|= UniFiError\(")
+    offenders = [
+        f"{path.relative_to(package)}:{number}"
+        for path in sorted(package.rglob("*.py"))
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if bare.search(line)
+    ]
+    assert offenders == []
+    assert bare.search('raise UniFiError("x")')

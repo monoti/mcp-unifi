@@ -834,9 +834,9 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
                 except UniFiError as restore_exc:
                     logger.error(
                         "provision_camera rollback failed",
-                        extra={"step": step, "error": str(restore_exc)},
+                        extra={"step": step, "error": safe_error(restore_exc)},
                     )
-                    actions.append({step: f"restore_failed: {restore_exc}"})
+                    actions.append({step: f"restore_failed: {safe_error(restore_exc)}"})
                     continue
                 if restored is None:
                     actions.append({step: "restore_unconfirmed: controller returned no record"})

@@ -661,7 +661,10 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         except RecursionError:
             return err("malformed spec_yaml: nested too deeply")
         except yaml.YAMLError as exc:
-            return err(f"malformed spec_yaml: {exc}")
+            # Position only: PyYAML's message quotes the document, which can hold a secret.
+            mark = getattr(exc, "problem_mark", None)
+            where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+            return err(f"malformed spec_yaml: not valid YAML{where} ({type(exc).__name__})")
 
         if spec is None:
             spec = {}

@@ -45,6 +45,7 @@ from mcp_unifi.clients.errors import (
     describe_error_body,
     error_fields,
     mark_gateway_ambiguous,
+    mark_outcome_unknown,
     parse_json_body,
     safe_error,
 )
@@ -96,7 +97,7 @@ def _created_id(created: Any, what: str) -> str:
     )
     # A caller that rolls back must say the object may be there, not that
     # everything was undone.
-    error.outcome_unknown = True
+    mark_outcome_unknown(error)
     raise error
 
 

@@ -1435,13 +1435,12 @@ def _load_controllers_from_yaml(path: Path) -> list[ControllerConfig]:
           api_key: abc123
           port: 443
           site: default
-          verify_ssl: false
         - name: office
           host: 10.0.0.1
           api_key: def456
         - name: datacenter
           host: unifi.example.com
-          api_key_file: /run/secrets/unifi_api_key   # verify_ssl defaults to true here
+          api_key_file: /run/secrets/unifi_api_key
         - name: home
           host: 192.168.1.1
           api_key: ghi789

@@ -293,6 +293,24 @@ async def test_readiness_tracks_audit_failure():
         assert "synthetic-secret" not in response.text
 
 
+async def test_readiness_does_not_write_a_record_for_every_probe(tmp_path, monkeypatch):
+    """``/ready`` needs no token, so a caller must not control how much it writes."""
+    from mcp_unifi import server as server_module
+
+    server = build_server(Settings(stub_mode=True, auth_required=False))
+    path = tmp_path / "ready.jsonl"
+    audit.set_audit_log(audit.AuditLog(audit.FileSink(path)))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(server.http_app()), base_url="http://test"
+    ) as client:
+        for _ in range(20):
+            assert (await client.get("/ready")).status_code == 200
+        assert len(path.read_text().splitlines()) == 1
+        monkeypatch.setattr(server_module, "READINESS_WRITE_SECONDS", 0.0)
+        assert (await client.get("/ready")).status_code == 200
+        assert len(path.read_text().splitlines()) == 2
+
+
 @respx.mock
 async def test_confirmation_uses_original_exact_operator_grant(authority):
     from mcp_unifi.cli.approve import create_grant

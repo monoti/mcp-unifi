@@ -60,10 +60,26 @@ OUTCOME_UNKNOWN_ADVICE = (
 )
 
 
+def mark_outcome_unknown(error: Exception) -> None:
+    """Mark ``error`` as a write that may have been applied, and its operation with it.
+
+    The operation carries the mark to the mutation journal, so a grant spent on
+    a write that timed out is recorded as ``uncertain`` and not as ``error``.
+    """
+    from mcp_unifi.authority import OPERATION
+
+    # UniFiError declares the attribute; the Protect and Access errors are
+    # plain exceptions and take it too.
+    error.outcome_unknown = True  # type: ignore[attr-defined]
+    operation = OPERATION.get()
+    if operation is not None:
+        operation.uncertain = True
+
+
 def mark_gateway_ambiguous(error: UniFiError, method: str, status: int, *, read: bool) -> None:
     """Mark a write answered 502 or 504 by the proxy as one of unknown outcome."""
     if not read and method.upper() != "GET" and status in GATEWAY_AMBIGUOUS_STATUSES:
-        error.outcome_unknown = True
+        mark_outcome_unknown(error)
         error.args = (str(error) + OUTCOME_UNKNOWN_ADVICE,)
 
 
@@ -72,7 +88,7 @@ def mark_accepted_but_unread(error: UniFiError) -> None:
 
     On its own, "GET returned 403" tells the caller that nothing changed.
     """
-    error.outcome_unknown = True
+    mark_outcome_unknown(error)
     error.args = (
         f"The write was accepted with no record in the reply, and reading the result back "
         f"failed: {error}.{OUTCOME_UNKNOWN_ADVICE}",
@@ -271,7 +287,8 @@ def parse_json_body(resp: httpx.Response, label: str, *, writes: bool = False) -
             f"({content_type}, {len(resp.content)} bytes)"
             + (f".{OUTCOME_UNKNOWN_ADVICE}" if writes else "")
         )
-        error.outcome_unknown = writes
+        if writes:
+            mark_outcome_unknown(error)
         raise error from exc
 
 

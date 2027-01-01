@@ -32,6 +32,8 @@ class Operation:
     arguments: dict[str, Any] | None
     attempts: dict[tuple[Authority, str, str], str] = field(default_factory=dict)
     scope_denial: ControllerScopeDenied | None = None
+    #: A write under this operation may have been applied although it failed.
+    uncertain: bool = False
 
 
 OPERATION: ContextVar[Operation | None] = ContextVar("unifi_operation", default=None)
