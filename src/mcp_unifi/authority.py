@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -8,7 +9,8 @@ import sqlite3
 import stat
 import time
 import uuid
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,8 +20,7 @@ from weakref import WeakKeyDictionary
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from mcp_unifi.clients.errors import ControllerScopeDenied
-from mcp_unifi.clients.errors import DiagnosticError as UniFiError
+from mcp_unifi.clients.errors import ControllerScopeDenied, DiagnosticError
 from mcp_unifi.redaction import scrub
 
 
@@ -27,7 +28,8 @@ from mcp_unifi.redaction import scrub
 class Operation:
     principal: str | None
     tool: str
-    arguments: dict[str, Any]
+    #: ``None`` when they cannot be written as JSON exactly, so no grant can match.
+    arguments: dict[str, Any] | None
     attempts: dict[tuple[Authority, str, str], str] = field(default_factory=dict)
     scope_denial: ControllerScopeDenied | None = None
 
@@ -85,11 +87,11 @@ def intent_digest(
 def secure_path(path: Path, *, directory: bool = False) -> None:
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or info.st_mode & 0o077:
-        raise UniFiError("Approval and journal paths require owner-only permissions.")
+        raise DiagnosticError("Approval and journal paths require owner-only permissions.")
     if info.st_uid != os.getuid():
-        raise UniFiError("Approval and journal paths must belong to the service user.")
+        raise DiagnosticError("Approval and journal paths must belong to the service user.")
     if not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)):
-        raise UniFiError("Invalid approval or journal path type.")
+        raise DiagnosticError("Invalid approval or journal path type.")
 
 
 ATTEMPTS_SCHEMA = (
@@ -120,13 +122,13 @@ def initialize_journal(path: Path) -> str:
     secure_path(path)
     current = path.stat()
     if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
-        raise UniFiError("Mutation journal changed during initialization.")
+        raise DiagnosticError("Mutation journal changed during initialization.")
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as connection, connection:
         connection.execute("PRAGMA synchronous=EXTRA")
         connection.execute("PRAGMA fullfsync=ON")
         current = path.stat()
         if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
-            raise UniFiError("Mutation journal changed during initialization.")
+            raise DiagnosticError("Mutation journal changed during initialization.")
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(ATTEMPTS_SCHEMA)
         connection.execute(META_SCHEMA)
@@ -134,12 +136,12 @@ def initialize_journal(path: Path) -> str:
     secure_path(path)
     current = path.stat()
     if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
-        raise UniFiError("Mutation journal changed during initialization.")
+        raise DiagnosticError("Mutation journal changed during initialization.")
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         current = os.fstat(descriptor)
         if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
-            raise UniFiError("Mutation journal changed during initialization.")
+            raise DiagnosticError("Mutation journal changed during initialization.")
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
@@ -147,7 +149,7 @@ def initialize_journal(path: Path) -> str:
     return generation
 
 
-class _GrantRefused(UniFiError):
+class _GrantRefused(DiagnosticError):
     pass
 
 
@@ -182,23 +184,23 @@ class Authority:
         self, generation: str, connection: sqlite3.Connection | None = None
     ) -> None:
         if self.journal is None:
-            raise UniFiError("A durable mutation journal is required.")
+            raise DiagnosticError("A durable mutation journal is required.")
         secure_path(self.journal.parent, directory=True)
         secure_path(self.journal)
         if connection is not None and connection.execute(
             "SELECT singleton,version,journal_id FROM journal_meta"
         ).fetchall() != [(1, 2, generation)]:
-            raise UniFiError("Mutation journal generation changed.")
+            raise DiagnosticError("Mutation journal generation changed.")
         info = self.journal.stat()
         identity = (info.st_dev, info.st_ino, generation)
         if self._journal_identity is not None and identity != self._journal_identity:
-            raise UniFiError("Mutation journal identity changed.")
+            raise DiagnosticError("Mutation journal identity changed.")
 
     def _connection(self) -> sqlite3.Connection:
         connection = None
         try:
             if self.journal is None:
-                raise UniFiError("A durable mutation journal is required.")
+                raise DiagnosticError("A durable mutation journal is required.")
             secure_path(self.journal.parent, directory=True)
             secure_path(self.journal)
             before = self.journal.stat()
@@ -211,36 +213,36 @@ class Authority:
                 connection.execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL")
             )
             if schema != {"attempts": ATTEMPTS_SCHEMA, "journal_meta": META_SCHEMA}:
-                raise UniFiError("Invalid mutation journal schema.")
+                raise DiagnosticError("Invalid mutation journal schema.")
             rows = connection.execute(
                 "SELECT singleton,version,journal_id FROM journal_meta"
             ).fetchall()
             if len(rows) != 1 or rows[0][:2] != (1, 2):
-                raise UniFiError("Invalid mutation journal metadata.")
+                raise DiagnosticError("Invalid mutation journal metadata.")
             generation = rows[0][2]
             if (
                 not isinstance(generation, str)
                 or len(generation) != 32
                 or any(c not in "0123456789abcdef" for c in generation)
             ):
-                raise UniFiError("Invalid mutation journal generation.")
+                raise DiagnosticError("Invalid mutation journal generation.")
             self._check_identity(generation)
             after = self.journal.stat()
             if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-                raise UniFiError("Mutation journal changed during open.")
+                raise DiagnosticError("Mutation journal changed during open.")
             if self._journal_identity is None:
                 self._journal_identity = (after.st_dev, after.st_ino, generation)
             _sync_directory(self.journal.parent)
             return connection
-        except (OSError, sqlite3.Error, UniFiError) as exc:
+        except (OSError, sqlite3.Error, DiagnosticError) as exc:
             if connection is not None:
                 connection.close()
             self.healthy = False
-            raise UniFiError("Mutation journal is unavailable or invalid.") from exc
+            raise DiagnosticError("Mutation journal is unavailable or invalid.") from exc
 
     def journal_id(self) -> str:
         if not self.healthy:
-            raise UniFiError("Mutation approval or durable audit is unavailable.")
+            raise DiagnosticError("Mutation approval or durable audit is unavailable.")
         with closing(self._connection()):
             assert self._journal_identity is not None
             return self._journal_identity[2]
@@ -249,11 +251,15 @@ class Authority:
         self.check_scope(controller)
         operation = OPERATION.get()
         if self.readonly or operation is None or not operation.principal:
-            raise UniFiError("Real writes require writable mode and a trusted caller identity.")
+            raise DiagnosticError(
+                "Real writes require writable mode and a trusted caller identity."
+            )
         if not self.healthy or self.grants is None:
-            raise UniFiError("Mutation approval or durable audit is unavailable.")
+            raise DiagnosticError("Mutation approval or durable audit is unavailable.")
         if controller not in self.scopes.get(operation.principal, []):
             self._refuse_scope("Writable callers require an explicit controller scope.")
+        if operation.arguments is None:
+            raise DiagnosticError("These arguments cannot be matched to an operator grant.")
         generation = self.journal_id()
         key = (self, controller, site)
         if key in operation.attempts:
@@ -265,12 +271,12 @@ class Authority:
                         "SELECT outcome FROM attempts WHERE grant_id=?", (operation.attempts[key],)
                     ).fetchone()
                     if row != ("pending",):
-                        raise UniFiError("Pending mutation journal state is missing.")
+                        raise DiagnosticError("Pending mutation journal state is missing.")
                     self._check_identity(generation, connection)
                 self._check_identity(generation)
-            except (OSError, sqlite3.Error, UniFiError) as exc:
+            except (OSError, sqlite3.Error, DiagnosticError) as exc:
                 self.healthy = False
-                raise UniFiError(
+                raise DiagnosticError(
                     "Mutation journal continuation failed. No controller write was made."
                 ) from exc
             return
@@ -286,7 +292,7 @@ class Authority:
                 with os.fdopen(descriptor) as file:
                     grant = OperatorGrant.model_validate_json(file.read(16385))
             except (OSError, ValueError) as exc:
-                raise UniFiError("Invalid operator grant file.") from exc
+                raise DiagnosticError("Invalid operator grant file.") from exc
             if (
                 grant.journal_id == generation
                 and grant.digest == digest
@@ -298,24 +304,32 @@ class Authority:
             ):
                 matches.append(grant)
         if not matches:
-            raise UniFiError("No exact unexpired operator grant authorizes this operation.")
+            raise DiagnosticError("No exact unexpired operator grant authorizes this operation.")
         from mcp_unifi import audit
+        from mcp_unifi.modules._audit import current_operation_id
 
-        await audit.get_audit_log().emit(
-            controller=controller,
-            tool=operation.tool,
-            args=operation.arguments,
-            result={"phase": "intent"},
-            success=False,
-            latency_ms=0,
-            client_id=operation.principal,
-        )
+        try:
+            await audit.get_audit_log().emit(
+                controller=controller,
+                tool=operation.tool,
+                args=operation.arguments,
+                result={"phase": "intent"},
+                success=False,
+                latency_ms=0,
+                client_id=operation.principal,
+                operation_id=current_operation_id(),
+                raise_errors=True,
+            )
+        except Exception as exc:
+            raise DiagnosticError(
+                "The intent could not be recorded in the audit log. No controller write was made."
+            ) from exc
         if not self.healthy:
-            raise UniFiError("Mutation approval or durable audit is unavailable.")
+            raise DiagnosticError("Mutation approval or durable audit is unavailable.")
         if not audit.get_audit_log().healthy:
-            raise UniFiError("Audit is unhealthy. No controller write was made.")
+            raise DiagnosticError("Audit is unhealthy. No controller write was made.")
         if all(time.time() >= grant.expires for grant in matches):
-            raise UniFiError("Operator grant expired before durable consumption.")
+            raise DiagnosticError("Operator grant expired before durable consumption.")
         try:
             with closing(self._connection()) as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
@@ -361,9 +375,9 @@ class Authority:
             self._check_identity(generation)
         except _GrantRefused:
             raise
-        except (OSError, sqlite3.Error, UniFiError, ValueError) as exc:
+        except (OSError, sqlite3.Error, DiagnosticError, ValueError) as exc:
             self.healthy = False
-            raise UniFiError(
+            raise DiagnosticError(
                 "Durable prewrite audit failed. No controller write was made."
             ) from exc
         operation.attempts[key] = grant.id
@@ -379,7 +393,7 @@ class Authority:
                 (outcome, grant_id),
             )
             if cursor.rowcount != 1:
-                raise UniFiError("Missing pending mutation journal outcome.")
+                raise DiagnosticError("Missing pending mutation journal outcome.")
             self._check_identity(generation, connection)
         self._check_identity(generation)
 
@@ -391,11 +405,11 @@ class Authority:
                 continue
             try:
                 if not self.healthy or not audit.get_audit_log().healthy:
-                    raise UniFiError("Audit completion failed.")
+                    raise DiagnosticError("Audit completion failed.")
                 self._record_outcome(grant_id, outcome)
-            except (OSError, sqlite3.Error, UniFiError) as exc:
+            except (OSError, sqlite3.Error, DiagnosticError) as exc:
                 self.healthy = False
-                raise UniFiError(
+                raise DiagnosticError(
                     "Controller outcome is uncertain because audit completion failed."
                 ) from exc
 
@@ -405,7 +419,7 @@ class Authority:
                 continue
             try:
                 self._record_outcome(grant_id, "uncertain")
-            except (OSError, sqlite3.Error, UniFiError):
+            except (OSError, sqlite3.Error, DiagnosticError):
                 self.healthy = False
 
 
@@ -419,23 +433,81 @@ class Target:
 CLIENTS: WeakKeyDictionary[httpx.AsyncClient, Target] = WeakKeyDictionary()
 
 
-async def before_request(client: httpx.AsyncClient, method: str, url: str) -> None:
-    if method.upper() in {"GET", "HEAD", "OPTIONS"}:
-        return
-    path = httpx.URL(url).path
-    if (
-        method.upper() == "POST"
-        and "/proxy/network/api/s/" in path
-        and path.endswith("/stat/session")
-    ):
+def settle(operation: Operation, outcome: str) -> None:
+    """Record ``outcome`` for every grant ``operation`` consumed, or raise."""
+    for authority in {owner for owner, _controller, _site in operation.attempts}:
+        authority.complete(operation, outcome)
+
+
+def settle_unrecorded(operation: Operation) -> None:
+    """Refuse later writes: what ``operation`` did could not be recorded."""
+    authorities = {owner for owner, _controller, _site in operation.attempts}
+    for authority in authorities:
+        authority.healthy = False
+    for authority in authorities:
+        authority.try_record_uncertain_outcome(operation)
+
+
+@contextmanager
+def background_operation() -> Iterator[Operation | None]:
+    """Give a job that outlives its tool call an operation of its own.
+
+    The tool call settles every grant its operation holds when it returns, so a
+    job still writing under that operation would find its grant closed. Inside
+    the block the current operation is a copy with no grants. Call
+    :func:`before_job` and create the task in it, then :func:`settle` the copy
+    when the job ends.
+    """
+    current = OPERATION.get()
+    job = (
+        None
+        if current is None
+        else Operation(current.principal, current.tool, copy.deepcopy(current.arguments))
+    )
+    token = OPERATION.set(job)
+    try:
+        yield job
+    finally:
+        OPERATION.reset(token)
+
+
+def _is_mock_transport(client: httpx.AsyncClient, url: str) -> bool:
+    """True when the transport that would carry this request is an in-memory mock."""
+    return isinstance(client._transport_for_url(httpx.URL(url)), httpx.MockTransport)
+
+
+async def before_job(backend: Any) -> None:
+    """Consume the grant a job will write under, before the job starts.
+
+    Without this the caller would be told that the job started, and the refusal
+    would show up only in the job's status. A stub backend has no client and
+    needs no grant.
+    """
+    client = getattr(backend, "client", None)
+    if client is not None:
+        await before_request(client._client, "POST", client._base)
+
+
+async def before_request(
+    client: httpx.AsyncClient, method: str, url: str, *, read: bool = False
+) -> None:
+    """Refuse a request that changes a real controller without an operator grant.
+
+    ``read`` is the client's own statement that a non-GET request only queries
+    (a search sent as a ``POST`` body). It comes from the call site in this
+    package, never from a tool argument.
+    """
+    if read or method.upper() in {"GET", "HEAD", "OPTIONS"}:
         return
     target = CLIENTS.get(client)
-    if isinstance(client._transport_for_url(httpx.URL(url)), httpx.MockTransport):
+    if _is_mock_transport(client, url):
         if target is not None:
             target.authority.check_scope(target.controller)
             if target.authority.readonly:
-                raise UniFiError("Real client is read-only.")
+                raise DiagnosticError("Real client is read-only.")
         return
     if target is None:
-        raise UniFiError("Real mutation client is not registered with the authorization boundary.")
+        raise DiagnosticError(
+            "Real mutation client is not registered with the authorization boundary."
+        )
     await target.authority.begin(target.controller, target.site)

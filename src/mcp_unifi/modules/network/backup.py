@@ -17,15 +17,32 @@ Envelope shape (``schema = "1"``):
       "controller": "default",
       "ts": "2026-05-15T12:34:56+00:00",
       "secrets_stripped": true,
+      "not_included": {"firewall_policies": "...", ...},
       "resources": {
         "networks": [...],
+        "firewall_groups": [...],
         "wlans": [...],
         "firewall_rules": [...],
         "port_profiles": [...],
         "dhcp_leases": [...],
-        "port_forwards": [...]
+        "port_forwards": [...],
+        "firewall_policies": [...],
+        "firewall_zones": [...]
       }
     }
+
+``not_included`` names every kind of persistent configuration the envelope
+does NOT carry (see :data:`NOT_INCLUDED`). ``restore_config`` repeats the
+same list as ``not_restored`` in its plan, so a backup is never mistaken for
+a whole-site snapshot.
+
+``firewall_policies`` and ``firewall_zones`` carry the Zone-Based Firewall:
+operator-created policies only, with zones and networks by name. Both are
+built and restored by :mod:`._backup_zbf`, which documents the field handling.
+Restore creates and updates operator policies through the Integration API and
+never writes a controller-managed policy or a zone, and never deletes a
+policy. Adding the two sections did not change ``schema``: an envelope
+without them restores exactly as before, and an older server ignores them.
 
 Secret handling
 ---------------
@@ -44,11 +61,13 @@ The audit log captures resource counts and the envelope schema/version only —
 never the full backup blob (too large; secrets are sentineled but the flag
 still warrants treating the blob as operator-handled output).
 
-On restore, if ``secrets_stripped: true``, any restored WLAN or network still
-carrying the sentinel is forced ``enabled=False`` so a sentinel-passphrase SSID
-is never broadcast and a VPN tunnel is never stood up on a pre-shared key that
-is a published constant. The operator must reset each secret and re-enable
-manually. A warning is included in the response.
+On restore, any restored WLAN or network still carrying the sentinel is
+forced ``enabled=False`` so a sentinel-passphrase SSID is never broadcast and
+a VPN tunnel is never stood up on a pre-shared key that is a published
+constant. The values themselves are checked, whatever the envelope's
+``secrets_stripped`` flag says: an envelope trimmed or rebuilt by hand can
+carry the sentinel under ``secrets_stripped: false``. The operator must reset
+each secret and re-enable manually. A warning is included in the response.
 
 Identity & ordering
 -------------------
@@ -56,22 +75,48 @@ Resources are matched by ``name`` (case-insensitive, trim) for everything
 except DHCP leases (matched by ``mac``) and port forwards (matched by
 ``name``, falling back to ``(fwd, fwd_port)``).
 
+An identity held by more than one record, on the site or in the backup, while
+the other side also holds it, cannot be matched record to record. Restore
+does not pick one: the plan carries a ``blocked`` action for that identity
+and nothing under it is created or deleted. (An identity only one side holds
+is unambiguous however many records share it: all are created, or all are
+deleted.)
+
 Apply plan order avoids the controller's referential constraints:
 
 * **Deletes** (extras the backup didn't authorize) execute first, in the
   order: firewall_rules -> port_forwards -> wlans -> dhcp_leases ->
   port_profiles -> networks.
+  A record the controller marks ``attr_no_delete`` (the WAN network, for
+  one) is never deleted; the plan reports it as a ``skip``.
+  Firewall groups are never deleted as extras: zone policies and other
+  objects this backup does not cover can reference them, so an extra group
+  is reported as a ``skip``.
 * **Creates** (in the backup but not on the controller) execute next, in the
-  reverse order: networks -> port_profiles -> dhcp_leases -> wlans ->
-  port_forwards -> firewall_rules. WLANs and DHCP leases that reference a
-  network ID are rebound to the matching network on the live controller via
-  the ``name`` index — the saved ``_id`` from the source controller does not
-  survive cross-controller restore.
+  reverse order: networks -> firewall_groups -> port_profiles ->
+  dhcp_leases -> wlans -> port_forwards -> firewall_rules.
+* **References.** A recreated network or group gets a new ``_id``, so every
+  field in a restored record that points at one by id (``networkconf_id``,
+  any ``*_networkconf_id`` / ``*_networkconf_ids``, a lease's
+  ``network_id``, any ``*firewallgroup_id(s)``) is remapped to the id the
+  target has after the restore: the id of the matching record already on
+  the site, or the id the restore just created. Networks and groups keep
+  their source ``_id`` in the envelope for exactly this. A reference the plan
+  cannot resolve (the target is not in the backup, has no name, or shares
+  its name) turns that record's create into a ``blocked`` action in the
+  preview, so it is never written with a dangling id. On UniFi Network 11 a
+  network's ``_id`` is a UUID and its old ObjectId is kept as ``legacy_id``,
+  and a lease written before the migration stores that legacy id as its
+  ``network_id``; a reference in either form resolves to the same network
+  and is rewritten to the target's ``_id``. ``legacy_id`` and
+  ``external_id`` are controller-assigned and never sent in a create.
 * **Updates** are deliberately not generated in this version. A field that
   drifted on the controller remains; we surface it in dry-run output as
   ``would_apply`` *create* / *delete* / both, never as patch. (The composite
   reapply-by-recreate path keeps the restore idempotent and avoids an
-  N-field-deep partial-update rollback story.)
+  N-field-deep partial-update rollback story.) Zone policies are the
+  exception: they are never deleted, so a changed one is updated in place
+  (only the fields that differ), and rollback PUTs back the body it had.
 
 Rollback semantics
 ------------------
@@ -92,16 +137,28 @@ from typing import TYPE_CHECKING, Any
 
 from mcp_unifi.annotations import DESTRUCTIVE, READ_ONLY
 from mcp_unifi.backends import Backend
-from mcp_unifi.clients.errors import safe_error
+from mcp_unifi.clients import zone_policy as zp
+from mcp_unifi.clients.errors import DiagnosticError, outcome_unknown, safe_error
+from mcp_unifi.clients.integration import CreatedButUnreadError
 from mcp_unifi.clients.unifi import UniFiError
 from mcp_unifi.dispatcher import resolve_backend
 from mcp_unifi.modules._audit import audited
 from mcp_unifi.modules._params import (
     BoundedJson,
 )
-from mcp_unifi.modules.network._common import format_json, make_err, upsert_dhcp_lease
+from mcp_unifi.modules.network import _backup_zbf as zbf
+from mcp_unifi.modules.network._common import (
+    created_private_id,
+    finish_once_started,
+    format_json,
+    format_round_trip_json,
+    make_err,
+    network_refs,
+    upsert_dhcp_lease,
+)
 from mcp_unifi.modules.network._pending import format_preview_envelope, get_pending_actions
-from mcp_unifi.redaction import REDACTED, REDACTED_OUTPUT, is_sensitive
+from mcp_unifi.modules.network._zone_policy import site_is_zone_based
+from mcp_unifi.redaction import REDACTED_ON_BACKUP, REDACTION_MARKERS, is_marker, is_sensitive
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -119,11 +176,12 @@ BACKUP_SCHEMA: str = "1"
 #: passes this sentinel through to the controller verbatim and forces the
 #: restored WLAN to ``enabled=False`` so a sentinel-passphrase SSID is never
 #: broadcast.
-REDACTED_PASSPHRASE: str = "<redacted-on-backup>"  # noqa: S105 - sentinel literal
+REDACTED_PASSPHRASE: str = REDACTED_ON_BACKUP
 
 #: Resource types in the order they are created on apply (parents first).
 CREATE_ORDER: tuple[str, ...] = (
     "networks",
+    "firewall_groups",
     "port_profiles",
     "dhcp_leases",
     "wlans",
@@ -134,12 +192,34 @@ CREATE_ORDER: tuple[str, ...] = (
 #: Resource types in the order they are deleted on apply (children first).
 DELETE_ORDER: tuple[str, ...] = tuple(reversed(CREATE_ORDER))
 
+#: Types other records point at by ``_id``. Their records keep the source
+#: ``_id`` in the envelope so restore can remap those pointers.
+_REFERENCED_TYPES: frozenset[str] = frozenset({"networks", "firewall_groups"})
+
+#: Types restore creates when missing but never deletes as extras. A firewall
+#: group can be referenced by Zone-Based Firewall policies and other objects
+#: outside this backup; deleting one the backup does not know would break them.
+_NEVER_DELETED: frozenset[str] = frozenset({"firewall_groups"})
+
+#: Persistent configuration a backup does NOT carry, keyed by what it is, with
+#: what that means for a restore. Written into every envelope as
+#: ``not_included`` and repeated by ``restore_config`` as ``not_restored``.
+NOT_INCLUDED: dict[str, str] = {
+    "static_routes": "Static routes.",
+    "traffic_rules": "Traffic rules.",
+    "traffic_routes": "Traffic routes (policy-based routing).",
+    "content_filters": "Content filtering profiles.",
+    "dynamic_dns": "Dynamic DNS entries.",
+    "ap_groups": "AP groups.",
+    "site_settings": "Site settings sections, such as threat management (ips) and Teleport.",
+    "devices_and_clients": "Adopted devices and client state (transient, by design).",
+}
+
 #: Fields stripped from every resource record before it lands in the backup
 #: envelope. ``_id`` and ``site_id`` are controller-assigned and would only
 #: confuse a cross-controller restore; we re-derive the network binding by
-#: name during restore. Networks themselves keep their ``_id`` (see
-#: ``_strip_for_backup``) so wlan/lease references can be resolved back to a
-#: name during restore.
+#: name during restore. Networks and firewall groups keep their ``_id`` (see
+#: ``_strip_for_backup``) so references to them can be remapped on restore.
 _DROP_FIELDS: frozenset[str] = frozenset({"_id", "site_id"})
 
 
@@ -148,11 +228,9 @@ _DROP_FIELDS: frozenset[str] = frozenset({"_id", "site_id"})
 # ---------------------------------------------------------------------------
 
 
-def _norm(value: object) -> str:
-    """Trim + lowercase a value for case-insensitive matching."""
-    if value is None:
-        return ""
-    return str(value).strip().lower()
+#: Trim + lowercase a value for case-insensitive matching. Shared with the
+#: zone policy half so both halves of a restore match names the same way.
+_norm = zbf.norm
 
 
 def _identity(resource_type: str, record: dict[str, Any]) -> str:
@@ -183,16 +261,64 @@ def _strip(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _strip_for_backup(rtype: str, record: dict[str, Any]) -> dict[str, Any]:
-    """Like :func:`_strip`, but preserves ``_id`` on networks.
+    """Like :func:`_strip`, but preserves ``_id`` on referenced types.
 
-    Networks keep their original controller-assigned ``_id`` in the envelope
-    so that WLAN ``networkconf_id`` and DHCP ``network_id`` references can be
-    resolved back to a network name during restore. ``site_id`` is still
-    dropped (it doesn't survive cross-controller restore either).
+    Networks and firewall groups keep their original controller-assigned
+    ``_id`` in the envelope so that references to them (a WLAN's
+    ``networkconf_id``, a rule's ``src_firewallgroup_ids``) can be remapped
+    during restore. ``site_id`` is still dropped (it doesn't survive
+    cross-controller restore either).
     """
-    if rtype == "networks":
+    if rtype in _REFERENCED_TYPES:
         return {k: v for k, v in record.items() if k != "site_id"}
     return _strip(record)
+
+
+def _reference_target(rtype: str, key: str) -> str | None:
+    """Name the resource type a record field points at by ``_id``, if any.
+
+    Matched on the controller's own naming: ``networkconf_id`` and every
+    ``*_networkconf_id`` / ``*_networkconf_ids`` field point at networks (a
+    WLAN's binding, a rule's source and destination, a port profile's native
+    and tagged networks), a DHCP lease's ``network_id`` does too, and every
+    ``*firewallgroup_id`` / ``*firewallgroup_ids`` field points at a firewall
+    group. Matching the suffix rather than a fixed list covers sibling fields
+    a newer controller adds under the same convention.
+    """
+    if key == "networkconf_id" or key.endswith(("_networkconf_id", "_networkconf_ids")):
+        return "networks"
+    if rtype == "dhcp_leases" and key == "network_id":
+        return "networks"
+    if key.endswith(("firewallgroup_id", "firewallgroup_ids")):
+        return "firewall_groups"
+    return None
+
+
+def _source_refs(rtype: str, record: dict[str, Any]) -> tuple[str, ...]:
+    """Every id other records may point at ``record`` by, in a backup.
+
+    A network answers to its ``_id`` and its ``legacy_id`` (see
+    :func:`~mcp_unifi.modules.network._common.network_refs`): on Network 11 a
+    static lease written before the migration stores the legacy id as its
+    ``network_id``. A firewall group answers to its ``_id`` only.
+    """
+    if rtype == "networks":
+        return network_refs(record)
+    rid = record.get("_id")
+    return (rid,) if isinstance(rid, str) and rid else ()
+
+
+#: Fields a controller assigns to a record it creates, never taken from a
+#: payload. A restore that sent them back would ask the controller to reuse
+#: another record's ids (Network 11 keeps a network's and a WLAN's old
+#: ObjectId as ``legacy_id`` and its v1 id as ``external_id``).
+_CONTROLLER_ASSIGNED: tuple[str, ...] = ("legacy_id", "external_id")
+
+
+def _reference_values(value: Any) -> list[Any]:
+    """The ids a reference field holds: one string, or a list. Empty means unset."""
+    items = value if isinstance(value, list) else [value]
+    return [v for v in items if v not in ("", None)]
 
 
 def _redact_secrets(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
@@ -230,22 +356,59 @@ def _redact_secrets(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
     return out, seen_secret
 
 
-async def _snapshot(backend: Backend) -> dict[str, list[dict[str, Any]]]:
-    """Pull every persistent resource list off the backend."""
+async def _snapshot(backend: Backend) -> tuple[dict[str, list[dict[str, Any]]], str | None]:
+    """Pull every persistent resource list off the backend.
+
+    Returns ``(resources, zone_read_error)``. The second item is ``None``
+    unless the Zone-Based Firewall lists could not be read, in which case
+    ``resources`` has no ``firewall_policies`` / ``firewall_zones`` section.
+    """
     networks_raw = list(await backend.list_networks())
     wlans_raw = list(await backend.list_wlans())
     fw_raw = list(await backend.list_firewall_rules())
     profiles_raw = list(await backend.list_port_profiles())
     leases_raw = list(await backend.list_dhcp_leases())
     forwards_raw = list(await backend.list_port_forwards())
-    return {
+    groups_raw = list(await backend.list_firewall_groups())
+    out: dict[str, list[dict[str, Any]]] = {
         "networks": [_strip_for_backup("networks", r) for r in networks_raw],
+        "firewall_groups": [_strip_for_backup("firewall_groups", r) for r in groups_raw],
         "wlans": [_strip(r) for r in wlans_raw],
         "firewall_rules": [_strip(r) for r in fw_raw],
         "port_profiles": [_strip(r) for r in profiles_raw],
         "dhcp_leases": [_strip(r) for r in leases_raw],
         "port_forwards": [_strip(r) for r in forwards_raw],
     }
+    # Zone-Based Firewall. The v2 lists answer [] on a legacy site, so a
+    # legacy backup carries two empty sections. A console without the route
+    # at all must not lose its whole backup over it: the sections are left
+    # out and the envelope's not_included says why.
+    try:
+        policies_raw = list(await backend.list_firewall_policies())
+        zones_raw = list(await backend.list_firewall_zones())
+    except UniFiError as exc:
+        logger.warning("backup_config: zone-based firewall read failed: %s", exc)
+        return out, safe_error(exc)
+    out.update(
+        zbf.backup_sections(
+            policies=policies_raw, zones=zones_raw, networks=networks_raw, groups=groups_raw
+        )
+    )
+    return out, None
+
+
+def _not_included(zone_read_error: str | None) -> dict[str, str]:
+    """What this envelope does not carry: :data:`NOT_INCLUDED`, plus the zone
+    sections when the controller would not give them up."""
+    out = dict(NOT_INCLUDED)
+    if zone_read_error is not None:
+        reason = (
+            f"could not be read from this controller ({zone_read_error}); not backed up, "
+            "and a restore of this envelope leaves the site's zone policies as they are."
+        )
+        out[zbf.POLICIES] = f"Zone-Based Firewall policies: {reason}"
+        out[zbf.ZONES] = f"Zone-Based Firewall zones: {reason}"
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -253,23 +416,61 @@ async def _snapshot(backend: Backend) -> dict[str, list[dict[str, Any]]]:
 # ---------------------------------------------------------------------------
 
 
+def _group_by_identity(
+    rtype: str, records: list[dict[str, Any]]
+) -> dict[str, list[dict[str, Any]]]:
+    """Group records by identity key, keeping every record. Nameless ones are left out."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        ident = _identity(rtype, rec)
+        if ident:
+            out.setdefault(ident, []).append(rec)
+    return out
+
+
 def _plan(
     *,
     backup_resources: dict[str, list[dict[str, Any]]],
-    current: dict[str, list[dict[str, Any]]],
     current_with_ids: dict[str, list[dict[str, Any]]],
-) -> list[dict[str, Any]]:
-    """Build an ordered action plan to bring ``current`` to ``backup_resources``.
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
+    """Build an ordered action plan to bring the controller to ``backup_resources``.
 
     ``current_with_ids`` holds the controller records WITH their ``_id``
-    fields preserved so deletes can target them. ``current`` is the
-    name-indexed view used for matching.
+    fields preserved so deletes can target them.
+
+    Returns ``(actions, live_ids)``. ``live_ids`` maps, per referenced type,
+    a source ``_id`` from the backup to the id of the matching record already
+    on the site; references to records the plan creates are resolved at
+    apply time from the create response.
+
+    Matching used to index each side by identity in a dict, which kept one
+    record per name: a backup holding two rules called "Block RFC1918"
+    against a site holding one restored neither and said nothing. Every
+    record is now kept, and an identity both sides hold with a duplicate on
+    either becomes a ``blocked`` action instead of a silent pick.
     """
     actions: list[dict[str, Any]] = []
+    backup_groups = {
+        rtype: _group_by_identity(rtype, backup_resources.get(rtype, [])) for rtype in CREATE_ORDER
+    }
+    live_groups = {
+        rtype: _group_by_identity(rtype, current_with_ids.get(rtype, [])) for rtype in CREATE_ORDER
+    }
+    ambiguous: dict[str, set[str]] = {
+        rtype: {
+            ident
+            for ident, held in backup_groups[rtype].items()
+            if ident in live_groups[rtype] and (len(held) > 1 or len(live_groups[rtype][ident]) > 1)
+        }
+        for rtype in CREATE_ORDER
+    }
 
     # Deletes first — children before parents.
     for rtype in DELETE_ORDER:
-        backup_index = {_identity(rtype, r): r for r in backup_resources.get(rtype, [])}
+        if rtype not in backup_resources:
+            # The backup has no section for this type, so it has no opinion
+            # on it: nothing of the type is deleted.
+            continue
         for live in current_with_ids.get(rtype, []):
             ident = _identity(rtype, live)
             if not ident:
@@ -286,19 +487,104 @@ def _plan(
                     }
                 )
                 continue
-            if ident not in backup_index:
+            if ident in backup_groups[rtype]:
+                continue
+            if live.get("attr_no_delete"):
+                # The controller marks this record undeletable (the WAN
+                # network, built-in profiles). A backup that lacks it, such
+                # as one hand-built for a single network, used to plan its
+                # delete; a real console refuses that mid-plan, after earlier
+                # deletes have already run and cannot be undone.
                 actions.append(
                     {
-                        "action": "delete",
+                        "action": "skip",
                         "type": rtype,
-                        "id": live.get("_id"),
                         "name": live.get("name") or ident,
+                        "reason": "not in the backup, but the controller marks it attr_no_delete",
                     }
                 )
+                continue
+            if rtype in _NEVER_DELETED:
+                actions.append(
+                    {
+                        "action": "skip",
+                        "type": rtype,
+                        "name": live.get("name") or ident,
+                        "reason": (
+                            "not in the backup, but firewall groups are never deleted by "
+                            "restore: zone policies and other objects outside the backup "
+                            "can reference them"
+                        ),
+                    }
+                )
+                continue
+            actions.append(
+                {
+                    "action": "delete",
+                    "type": rtype,
+                    "id": live.get("_id"),
+                    "name": live.get("name") or ident,
+                }
+            )
+
+    # Where every source ``_id`` of a referenced type will point after the
+    # restore. ``None`` means "the record this plan creates"; a source id
+    # missing from ``targets`` cannot be resolved, for the reason in
+    # ``problems`` (or because no record in the backup carries it at all).
+    #
+    # A network is registered under every id it answers to (``_id`` and, on
+    # Network 11, ``legacy_id``; see :func:`_source_refs`), because a lease
+    # written before the migration points at its network by the legacy id.
+    # An id carried by two backed-up records is a problem whichever field
+    # carries it, so a reference that could name either is never resolved.
+    targets: dict[str, dict[str, str | None]] = {t: {} for t in _REFERENCED_TYPES}
+    problems: dict[str, dict[str, str]] = {t: {} for t in _REFERENCED_TYPES}
+    for rtype in _REFERENCED_TYPES:
+        for spec in backup_resources.get(rtype, []):
+            ident = _identity(rtype, spec)
+            for old_id in _source_refs(rtype, spec):
+                reason: str | None = None
+                target: str | None = None
+                if old_id in targets[rtype] or old_id in problems[rtype]:
+                    reason = "more than one record in the backup carries this _id"
+                elif not ident:
+                    reason = "the record it points at has no name in the backup"
+                elif ident in ambiguous[rtype]:
+                    reason = f"the record it points at shares the name {ident!r} with another"
+                elif ident in live_groups[rtype]:
+                    live_id = live_groups[rtype][ident][0].get("_id")
+                    if isinstance(live_id, str) and live_id:
+                        target = live_id
+                    else:
+                        reason = f"the site's record named {ident!r} has no _id"
+                if reason is not None:
+                    targets[rtype].pop(old_id, None)
+                    problems[rtype][old_id] = reason
+                else:
+                    targets[rtype][old_id] = target
+
+    def _unresolved(rtype: str, spec: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for key, value in spec.items():
+            target_type = _reference_target(rtype, key)
+            if target_type is None:
+                continue
+            for ref in _reference_values(value):
+                if isinstance(ref, str) and ref in targets[target_type]:
+                    continue
+                out.append(
+                    {
+                        "field": key,
+                        "id": ref,
+                        "reason": problems[target_type].get(str(ref))
+                        or f"no record in the backup's {target_type} carries this _id",
+                    }
+                )
+        return out
 
     # Creates next — parents before children.
     for rtype in CREATE_ORDER:
-        live_index = {_identity(rtype, r): r for r in current.get(rtype, [])}
+        reported: set[str] = set()
         for spec in backup_resources.get(rtype, []):
             ident = _identity(rtype, spec)
             if not ident:
@@ -311,17 +597,87 @@ def _plan(
                     }
                 )
                 continue
-            if ident not in live_index:
+            if ident in ambiguous[rtype]:
+                if ident not in reported:
+                    reported.add(ident)
+                    actions.append(
+                        {
+                            "action": "blocked",
+                            "type": rtype,
+                            "name": spec.get("name") or ident,
+                            "reason": (
+                                f"duplicate identity: {len(backup_groups[rtype][ident])} "
+                                f"in the backup, {len(live_groups[rtype][ident])} on the "
+                                "site; restore cannot tell which is which, so it creates "
+                                "and deletes none of them"
+                            ),
+                        }
+                    )
+                continue
+            if ident in live_groups[rtype]:
+                continue
+            unresolved = [] if rtype in _REFERENCED_TYPES else _unresolved(rtype, spec)
+            if unresolved:
                 actions.append(
                     {
-                        "action": "create",
+                        "action": "blocked",
                         "type": rtype,
                         "name": spec.get("name") or ident,
-                        "payload": spec,
+                        "reason": (
+                            "points at a record restore cannot resolve; writing it would "
+                            "leave a dangling id"
+                        ),
+                        "unresolved": unresolved,
+                        "record": spec,
                     }
                 )
+                continue
+            actions.append(
+                {
+                    "action": "create",
+                    "type": rtype,
+                    "name": spec.get("name") or ident,
+                    "payload": spec,
+                }
+            )
 
-    return actions
+    live_ids = {
+        rtype: {old: new for old, new in mapping.items() if new is not None}
+        for rtype, mapping in targets.items()
+    }
+    return actions, live_ids
+
+
+def _remap_references(
+    rtype: str, payload: dict[str, Any], id_maps: dict[str, dict[str, str]]
+) -> dict[str, Any]:
+    """Rewrite every reference field in ``payload`` to the target's id after restore.
+
+    The plan has already blocked any record with a reference it could not
+    resolve, so a miss here means the target's create returned no ``_id``.
+    That raises, which rolls the restore back, rather than writing the
+    source controller's id.
+    """
+    out = dict(payload)
+    for key, value in payload.items():
+        target_type = _reference_target(rtype, key)
+        if target_type is None:
+            continue
+        mapping = id_maps.get(target_type, {})
+
+        def _one(ref: Any, _key: str = key, _mapping: dict[str, str] = mapping) -> Any:
+            if ref in ("", None):
+                return ref
+            new = _mapping.get(ref) if isinstance(ref, str) else None
+            if new is None:
+                raise DiagnosticError(
+                    f"restore_config: {rtype} field {_key}={ref!r} has no restored "
+                    "record to point at"
+                )
+            return new
+
+        out[key] = [_one(r) for r in value] if isinstance(value, list) else _one(value)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +699,12 @@ async def _delete_by_type(backend: Backend, rtype: str, resource_id: str) -> boo
         return await backend.delete_dhcp_lease(resource_id)
     if rtype == "port_forwards":
         return await backend.delete_port_forward(resource_id)
+    if rtype == "firewall_groups":
+        # Reached only by rollback of a group this restore created.
+        return await backend.delete_firewall_group(resource_id)
+    if rtype == zbf.POLICIES:
+        # Reached only by rollback of a zone policy this restore created.
+        return await backend.delete_v1_firewall_policy(resource_id)
     raise ValueError(f"unknown resource type for delete: {rtype}")
 
 
@@ -363,6 +725,13 @@ async def _create_by_type(backend: Backend, rtype: str, payload: dict[str, Any])
         return await upsert_dhcp_lease(backend, payload)
     if rtype == "port_forwards":
         return await backend.create_port_forward(payload)
+    if rtype == "firewall_groups":
+        return await backend.create_firewall_group(payload)
+    if rtype == zbf.POLICIES:
+        # Integration API (ADR 0009). Its records carry ``id``, not ``_id``;
+        # hand back ``_id`` too so rollback and reporting read one key.
+        record = await backend.create_v1_firewall_policy(payload)
+        return {**record, "_id": record.get("id")}
     raise ValueError(f"unknown resource type for create: {rtype}")
 
 
@@ -372,13 +741,13 @@ async def _create_by_type(backend: Backend, rtype: str, payload: dict[str, Any])
 #: pass did not reach), so it is the spelling a caller actually sees in a
 #: ``backup_config`` result and pastes back; ``***`` is the audit-log sentinel,
 #: for a backup recovered from ``audit.jsonl``.
-_REDACTION_SENTINELS: frozenset[str] = frozenset({REDACTED_PASSPHRASE, REDACTED_OUTPUT, REDACTED})
+_REDACTION_SENTINELS: frozenset[str] = REDACTION_MARKERS
 
 
 def _carries_sentinel(value: Any) -> bool:
-    """True if any string at any depth of ``value`` is a redaction sentinel."""
+    """True if any string at any depth is a redaction sentinel, or a near copy of one."""
     if isinstance(value, str):
-        return value in _REDACTION_SENTINELS
+        return is_marker(value)
     if isinstance(value, dict):
         return any(_carries_sentinel(v) for v in value.values())
     if isinstance(value, list | tuple):
@@ -386,7 +755,7 @@ def _carries_sentinel(value: Any) -> bool:
     return False
 
 
-def _force_disable_if_redacted(payload: dict[str, Any], secrets_stripped: bool) -> dict[str, Any]:
+def _force_disable_if_redacted(payload: dict[str, Any]) -> dict[str, Any]:
     """If the payload still carries a redaction sentinel, force disable.
 
     Protects against broadcasting a sentinel-passphrase SSID on the wire, and
@@ -400,9 +769,13 @@ def _force_disable_if_redacted(payload: dict[str, Any], secrets_stripped: bool) 
     All three sentinel spellings count (see :data:`_REDACTION_SENTINELS`),
     and nested values are walked: the response serialiser redacts at every
     depth, so a peer list inside a network record can carry one too.
+
+    The envelope's ``secrets_stripped`` flag is deliberately not consulted.
+    It used to gate this check, so an envelope saying ``false`` (trimmed or
+    rebuilt by hand) had its sentinel written to the controller as a real
+    passphrase on an enabled SSID. The values are the evidence; the flag is
+    only a claim about them.
     """
-    if not secrets_stripped:
-        return payload
     if not _carries_sentinel(payload):
         return payload
     out = dict(payload)
@@ -424,33 +797,28 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # the controller (this is NOT the UniFi OS ".unf backup file" endpoint,
     # which would create a file on the console). Taking a backup is exactly
     # what an operator wants to still be able to do in read-only mode.
-    @audited("backup_config", mutates=False)
+    @audited("backup_config", mutates=False, risk="medium")
     async def backup_config(controller: str = "default") -> str:
         """Snapshot every persistent resource on the controller into one envelope.
 
         Side effects: None (read-only).
 
-        Captures networks/VLANs, WLANs, firewall rules, port profiles,
-        static DHCP reservations, and port forwards into one versioned JSON
-        envelope. Transient state (clients, devices, observability) is
-        excluded.
+        Covers networks, firewall groups, WLANs, legacy firewall rules, port
+        profiles, static DHCP leases, port forwards, and operator-created
+        Zone-Based Firewall policies with their zones, by name. Not covered,
+        and listed in ``not_included``: static routes, traffic rules and
+        routes, content filters, dynamic DNS, AP groups, site settings.
+        Secrets (WLAN passphrases, VPN keys, RADIUS secrets) become
+        ``<redacted-on-backup>`` and ``secrets_stripped`` is set;
+        ``restore_config`` writes such records disabled.
 
-        Secret handling: every sensitive field on a WLAN or network record
-        is replaced with the sentinel ``<redacted-on-backup>`` — WLAN
-        ``x_passphrase`` and the network VPN keys
-        (``x_ipsec_pre_shared_key``, ``x_private_key``, ``x_preshared_key``,
-        RADIUS ``x_secret``). The envelope flag ``secrets_stripped: true``
-        warns ``restore_config`` to force any restored WLAN or network still
-        carrying the sentinel to ``enabled=False``.
-
-        Returns the JSON envelope ``{"schema": "1", "controller": str,
-        "ts": iso8601, "secrets_stripped": bool, "resources": {...}}``.
+        Returns ``{"schema": "1", "controller", "ts", "secrets_stripped",
+        "not_included", "resources"}``.
 
         Example: backup_config(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -458,7 +826,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
         try:
-            resources = await _snapshot(backend)
+            resources, zone_read_error = await _snapshot(backend)
         except UniFiError as exc:
             logger.exception("backup_config: snapshot failed")
             return err(safe_error(exc))
@@ -477,6 +845,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             "controller": controller,
             "ts": datetime.now(tz=UTC).isoformat(),
             "secrets_stripped": secrets_stripped,
+            "not_included": _not_included(zone_read_error),
             "resources": resources,
         }
         # Audit emits the wrapped result, which is the envelope. To avoid
@@ -495,51 +864,66 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
                 "secrets_stripped": secrets_stripped,
             },
         )
-        return format_json(envelope)
+        # Not format_json: this envelope is restore_config's input, and
+        # restore matches records by name, so its controller text must come
+        # back exactly as read. Redacted, never neutralised (ADR 0013).
+        return format_round_trip_json(envelope)
 
     @mcp.tool(annotations=DESTRUCTIVE)
-    @audited("restore_config", mutates=True)
+    @audited("restore_config", mutates=True, risk="critical")
     async def restore_config(
         backup_json: BoundedJson,
         controller: str = "default",
-        dry_run: bool = False,
+        dry_run: bool = True,
     ) -> str:
         """Restore controller state from a ``backup_config`` envelope.
 
-        Side effects:
-        - Diffs the envelope against current controller state and applies
-          an ordered create/delete plan. Deletes run first (firewall_rules,
-          port_forwards, wlans, dhcp_leases, port_profiles, networks);
-          creates run second in the reverse order. No update path in this
-          version: drifted fields show up as a delete + create pair (or
-          stay put when names match).
-        - Cross-controller restore: if the envelope's ``controller``
-          differs from the target, the restore proceeds and the response
-          includes a warning.
-        - Stripped secrets: if ``secrets_stripped: true``, every restored
-          WLAN or network still carrying the sentinel in any field is forced
-          to ``enabled=False`` so a known-string SSID is never broadcast and
-          a VPN tunnel is never stood up on a public pre-shared key. The
-          operator must reset each secret and re-enable manually.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
-        - Rollback: if any sub-step fails, all prior creates are reverted
-          in reverse order and the response includes ``partial`` and
-          ``rolled_back`` keys. Deletes that already ran are NOT undone
-          (no copy was kept); the response reports them so the operator
-          can re-run with ``dry_run`` to inspect the residual gap.
+        ``dry_run`` defaults to True: returns the plan (``would_apply``) and
+        writes nothing. With ``dry_run=False``, by default
+        (``MCP_UNIFI_APPROVAL=token``) it returns a preview with a one-time
+        ``token`` and writes nothing until
+        ``confirm_destructive_action(token)``; with
+        ``MCP_UNIFI_APPROVAL=elicit`` the server asks the person and applies
+        in this call only once they approve.
 
-        Schema validation: ``schema != "1"`` returns an error envelope and
-        no action is taken.
+        Side effects (read the plan before applying):
+        - DELETES site records the backup lacks (firewall rules, port
+          forwards, WLANs, DHCP leases, port profiles, networks) for each
+          type the envelope holds, then creates what the site lacks. A
+          record whose name matches is left as it is, drifted fields
+          included; only zone policies are updated in place. Firewall
+          groups and zone policies are never deleted.
+        - Rollback: if a step fails, creates are deleted and updated zone
+          policies put back (``partial``, ``rolled_back``). Deletes that
+          already ran are NOT undone. A write with an unknown outcome stops
+          the run with nothing rolled back (``outcome_unknown``).
+        - A restored WLAN or network still holding a redacted secret is
+          written with ``enabled=False``; reset the secret and re-enable it.
+        - Not written, shown as ``blocked`` or ``skip``: unresolved
+          references, names held twice, zone-wide or inexpressible zone
+          policies, controller-managed policies, zones, and legacy
+          ``firewall_rules`` on a Zone-Based Firewall site. Routes, traffic
+          rules, content filters, dynamic DNS, AP groups and site settings
+          are untouched (``not_restored``).
+        - A lease held by ``legacy_id`` (Network 11) is written back with
+          the network's UUID ``_id``, even onto the same controller; what
+          the controller stores for that has not been verified live.
+        - A zone policy changed since the preview is refused. Policy order
+          is never changed; the plan warns where it differs.
+        - Another controller's envelope restores with a warning.
+          ``schema != "1"`` is an error and nothing is done.
+
+        Full matching and ordering rules: the docs site's
+        ``/guides/backup-restore/`` page.
 
         Example: restore_config(backup_json=snapshot, dry_run=True)
 
         Args:
             backup_json: The envelope JSON string from ``backup_config``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            controller: Name of the UniFi controller to target.
+            dry_run: True (default) returns the plan and writes nothing.
+                False previews with a confirm token, or applies once the
+                person approves in elicit mode.
         """
         # Parse envelope
         try:
@@ -561,10 +945,19 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         if not isinstance(backup_resources_raw, dict):
             return err("backup envelope is missing the 'resources' object")
 
-        # Coerce each section to a list of dicts; missing sections become [].
+        # Coerce each section to a list of dicts. A section the envelope does
+        # not have means "not in this backup", not "the site should have
+        # none": the plan leaves that type out entirely. It used to read as
+        # an empty list, so an envelope trimmed by hand to one section
+        # planned the delete of every record of every other type. An explicit
+        # empty list still means "the site should have none".
         backup_resources: dict[str, list[dict[str, Any]]] = {}
+        missing_sections: list[str] = []
         for rtype in CREATE_ORDER:
-            section = backup_resources_raw.get(rtype, [])
+            if rtype not in backup_resources_raw:
+                missing_sections.append(rtype)
+                continue
+            section = backup_resources_raw[rtype]
             if not isinstance(section, list):
                 return err(f"backup resources.{rtype} must be a list")
             cleaned: list[dict[str, Any]] = []
@@ -573,6 +966,19 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
                     return err(f"backup resources.{rtype} contains a non-object entry")
                 cleaned.append(item)
             backup_resources[rtype] = cleaned
+
+        # Zone-Based Firewall sections. Absent means a backup taken before
+        # policies were carried (or on a console whose zone lists could not
+        # be read): restore then writes no policy at all.
+        zbf_sections: dict[str, list[dict[str, Any]]] = {}
+        for section_name in (zbf.POLICIES, zbf.ZONES):
+            if section_name not in backup_resources_raw:
+                continue
+            section = backup_resources_raw[section_name]
+            if not isinstance(section, list) or not all(isinstance(i, dict) for i in section):
+                return err(f"backup resources.{section_name} must be a list of objects")
+            zbf_sections[section_name] = list(section)
+        policy_specs = zbf_sections.get(zbf.POLICIES)
 
         warnings: list[str] = []
         envelope_controller = envelope.get("controller")
@@ -583,12 +989,48 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             )
 
         secrets_stripped = bool(envelope.get("secrets_stripped"))
-        if secrets_stripped:
+        carries_sentinel = any(
+            _carries_sentinel(rec)
+            for rtype in ("wlans", "networks")
+            for rec in backup_resources.get(rtype, [])
+        )
+        if secrets_stripped or carries_sentinel:
+            if not secrets_stripped:
+                warnings.append(
+                    "The envelope says secrets_stripped is false, but records in it "
+                    "carry a redaction placeholder in place of a secret."
+                )
             warnings.append(
                 "Secrets were stripped from this backup. Any restored WLAN or "
                 "network carrying a stripped secret will be force-disabled — "
                 "that includes VPN networks, whose pre-shared key is not in "
                 "the envelope. Reset each secret and re-enable manually."
+            )
+
+        warnings.append(
+            "A backup does not contain routes, traffic rules, content filters, "
+            "dynamic DNS, AP groups or site settings; restore leaves those as "
+            "they are (see not_restored)."
+        )
+        if policy_specs is None:
+            warnings.append(
+                "This backup has no firewall_policies section (taken before zone "
+                "policies were backed up, or the controller's zone lists could not be "
+                "read). Zone-Based Firewall policies on the site are left as they are."
+            )
+        if "firewall_groups" not in backup_resources_raw:
+            warnings.append(
+                "This backup has no firewall_groups section (taken before groups "
+                "were backed up). Groups on the site are left as they are, and any "
+                "rule that references a group is blocked."
+            )
+        other_missing = [s for s in missing_sections if s != "firewall_groups"]
+        if other_missing:
+            warnings.append(
+                f"This backup has no section for: {', '.join(other_missing)}. Records "
+                "of those types on the site are left as they are: nothing is created "
+                "or deleted. An empty list for a section says the site should have "
+                "none."
             )
 
         try:
@@ -605,19 +1047,78 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
                 "port_profiles": list(await backend.list_port_profiles()),
                 "dhcp_leases": list(await backend.list_dhcp_leases()),
                 "port_forwards": list(await backend.list_port_forwards()),
+                "firewall_groups": list(await backend.list_firewall_groups()),
             }
         except UniFiError as exc:
             logger.exception("restore_config: live snapshot failed")
             return err(safe_error(exc))
 
-        # Strip ids for matching.
-        current = {k: [_strip(r) for r in v] for k, v in current_with_ids.items()}
-
-        plan = _plan(
+        plan, live_ids = _plan(
             backup_resources=backup_resources,
-            current=current,
             current_with_ids=current_with_ids,
         )
+
+        # A zone-based site has no legacy rulesets to restore into. Replaying
+        # the backup's firewall_rules there would at best be refused and at
+        # worst land rules the console ignores, so they are skipped and named.
+        try:
+            zone_based = await site_is_zone_based(backend)
+        except UniFiError as exc:
+            logger.exception("restore_config: firewall model detection failed")
+            return err(safe_error(exc))
+        if zone_based:
+            skipped_rules = 0
+            for i, action in enumerate(plan):
+                if action["type"] == "firewall_rules" and action["action"] in (
+                    "create",
+                    "blocked",
+                ):
+                    plan[i] = {
+                        "action": "skip",
+                        "type": "firewall_rules",
+                        "reason": "legacy firewall rule; this site uses zone policies",
+                        "record": action.get("payload", action.get("record")),
+                    }
+                    skipped_rules += 1
+            if skipped_rules:
+                warnings.append(
+                    f"This site runs the Zone-Based Firewall. {skipped_rules} legacy "
+                    "firewall rule(s) in the backup were skipped; recreate any you "
+                    "still need with create_firewall_policy."
+                )
+
+        # Zone-Based Firewall policies, after everything else: they point at
+        # networks by name, and are resolved against the site as it is now.
+        if policy_specs is not None:
+            try:
+                policy_plan, policy_warnings = await zbf.plan_policies(
+                    backend,
+                    policy_specs,
+                    zbf_sections.get(zbf.ZONES, []),
+                    networks_created={
+                        _norm(a.get("name"))
+                        for a in plan
+                        if a["type"] == "networks" and a["action"] == "create"
+                    },
+                    networks_deleted={
+                        _norm(a.get("name"))
+                        for a in plan
+                        if a["type"] == "networks" and a["action"] == "delete"
+                    },
+                )
+            except UniFiError as exc:
+                logger.exception("restore_config: zone policy planning failed")
+                return err(safe_error(exc))
+            plan.extend(policy_plan)
+            warnings.extend(policy_warnings)
+
+        blocked = [a for a in plan if a["action"] == "blocked"]
+        if blocked:
+            listed = "; ".join(f"{a['type']} {a['name']!r}: {a['reason']}" for a in blocked)
+            warnings.append(
+                f"{len(blocked)} record(s) are blocked and will not be written. "
+                f"Fix them in the envelope or on the site and run again. {listed}"
+            )
 
         if dry_run:
             return format_json(
@@ -625,12 +1126,15 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
                     "dry_run": True,
                     "controller": controller,
                     "warnings": warnings,
+                    "not_restored": dict(NOT_INCLUDED),
                     "would_apply": plan,
                     "summary": (
                         f"{sum(1 for a in plan if a['action'] == 'create')} "
                         "create(s), "
+                        f"{sum(1 for a in plan if a['action'] == 'update')} "
+                        "update(s), "
                         f"{sum(1 for a in plan if a['action'] == 'delete')} "
-                        "delete(s)"
+                        f"delete(s), {len(blocked)} blocked"
                     ),
                 }
             )
@@ -649,25 +1153,96 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         # token, and the plan captured HERE is the plan the token commits -- so a
         # preview cannot be swapped for a different change between the two calls.
         async def _execute() -> str:
-            # Build the old-id -> network-name map from the backup. Networks in
-            # the envelope keep their original ``_id`` so wlan/lease references
-            # can be resolved back to a name and then to a live id at apply time.
-            backup_netid_to_name: dict[str, str] = {}
-            for net in backup_resources["networks"]:
-                old_id = net.get("_id")
-                name = _norm(net.get("name"))
-                if isinstance(old_id, str) and name:
-                    backup_netid_to_name[old_id] = name
+            # Source id -> id after restore, per referenced type. Seeded with
+            # the records the plan matched on the site; each network or group
+            # this restore creates adds its own entry as it lands.
+            id_maps: dict[str, dict[str, str]] = {t: dict(m) for t, m in live_ids.items()}
+
+            # The plan was captured at preview time. A matched network or
+            # group deleted since then would leave every remapped reference
+            # to it dangling, so check before changing anything.
+            try:
+                still_there = {
+                    "networks": {n.get("_id") for n in await backend.list_networks()},
+                    "firewall_groups": {g.get("_id") for g in await backend.list_firewall_groups()},
+                }
+            except UniFiError as exc:
+                logger.exception("restore_config: pre-apply check failed")
+                return err(safe_error(exc))
+            gone = sorted(
+                f"{rtype} {live_id}"
+                for rtype, mapping in id_maps.items()
+                for live_id in mapping.values()
+                if live_id not in still_there[rtype]
+            )
+            if gone:
+                return err(
+                    "the site changed since the preview: "
+                    + ", ".join(gone)
+                    + " no longer exist. Nothing was applied; run restore_config again."
+                )
+
+            # The zone-based check above ran at preview time. A site can migrate
+            # to zones before the token is confirmed, and a legacy rule write
+            # there must not run, so look again when the plan holds any.
+            if any(
+                a["type"] == "firewall_rules" and a["action"] in ("create", "delete") for a in plan
+            ):
+                try:
+                    now_zone_based = await site_is_zone_based(backend)
+                except UniFiError as exc:
+                    logger.exception("restore_config: firewall model re-check failed")
+                    return err(safe_error(exc))
+                if now_zone_based:
+                    return err(
+                        "the site changed since the preview: it now uses the Zone-Based "
+                        "Firewall, which has no legacy firewall rules. Nothing was applied; "
+                        "run restore_config again."
+                    )
 
             # Apply. Track creates so rollback can undo them. Track executed
             # deletes for honest reporting (no undo path — no copy was kept).
             created_for_rollback: list[tuple[str, dict[str, Any]]] = []
+            # Zone policies this restore updated, with the body they had, so
+            # rollback can put each back.
+            updated_for_rollback: list[tuple[str, dict[str, Any]]] = []
             applied: list[dict[str, Any]] = []
+            #: The action being written when the apply stopped.
+            in_flight: dict[str, Any] | None = None
 
             async def _rollback() -> list[dict[str, Any]]:
                 actions: list[dict[str, Any]] = []
+                for policy_id, before in reversed(updated_for_rollback):
+                    try:
+                        await backend.update_v1_firewall_policy(policy_id, before)
+                    except UniFiError as exc:
+                        logger.error(
+                            "restore rollback of a zone policy update failed",
+                            extra={"id": policy_id, "error": safe_error(exc)},
+                        )
+                        actions.append({"type": zbf.POLICIES, "id": policy_id, "reverted": False})
+                        continue
+                    actions.append({"type": zbf.POLICIES, "id": policy_id, "reverted": True})
                 for rtype, record in reversed(created_for_rollback):
                     resource_id = record.get("_id")
+                    external_id = record.get("external_id")
+                    if not resource_id and external_id:
+                        lister = (
+                            backend.list_networks if rtype == "networks" else backend.list_wlans
+                        )
+                        resource_id = await created_private_id(lister, external_id)
+                        if resource_id is None:
+                            actions.append(
+                                {
+                                    "type": rtype,
+                                    "external_id": external_id,
+                                    "deleted": False,
+                                    "reason": (
+                                        "created, but not found again by its Integration API id"
+                                    ),
+                                }
+                            )
+                            continue
                     if not resource_id:
                         actions.append(
                             {
@@ -697,111 +1272,200 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
                 )
                 return actions
 
-            # Build the post-delete network-name-to-id index lazily; we refresh
-            # it after creates so WLAN/lease bindings resolve correctly.
-            async def _network_name_to_id() -> dict[str, str]:
-                nets = list(await backend.list_networks())
-                return {
-                    _norm(n.get("name")): n["_id"] for n in nets if isinstance(n.get("_id"), str)
-                }
-
-            try:
-                for action in plan:
-                    if action["action"] == "skip":
-                        applied.append(action)
-                        continue
-
-                    if action["action"] == "delete":
-                        rid = action["id"]
-                        rtype = action["type"]
-                        if not rid:
-                            applied.append({**action, "result": "skipped", "reason": "no _id"})
+            async def _apply() -> str:
+                nonlocal in_flight
+                try:
+                    for action in plan:
+                        in_flight = action
+                        if action["action"] in ("skip", "blocked"):
+                            applied.append(action)
                             continue
-                        ok = await _delete_by_type(backend, rtype, rid)
-                        applied.append({**action, "result": "deleted" if ok else "missing"})
-                        continue
 
-                    if action["action"] == "create":
-                        rtype = action["type"]
-                        payload = dict(action["payload"])
+                        if action["action"] == "delete":
+                            rid = action["id"]
+                            rtype = action["type"]
+                            if not rid:
+                                applied.append({**action, "result": "skipped", "reason": "no _id"})
+                                continue
+                            ok = await _delete_by_type(backend, rtype, rid)
+                            applied.append({**action, "result": "deleted" if ok else "missing"})
+                            continue
 
-                        # Networks kept their source ``_id`` in the envelope so
-                        # we could rebuild the old-id -> name map. Drop ``_id``
-                        # before sending the payload to the controller so we
-                        # don't try to dictate the new id.
-                        if rtype == "networks":
-                            payload.pop("_id", None)
+                        if action["action"] == "update" and action["type"] == zbf.POLICIES:
+                            # A user-defined zone policy already on the site: the
+                            # plan carries the whole PUT body and the body before.
+                            # The body was built from the policy as the preview
+                            # read it, and the PUT replaces the whole policy. An
+                            # edit made since would be overwritten unseen, so a
+                            # policy that changed is refused, not written.
+                            policy_id = str(action["id"])
+                            now = await backend.get_v1_firewall_policy(policy_id)
+                            if now is None or zp.put_body(now, {}) != action["before"]:
+                                applied.append(
+                                    {
+                                        **action,
+                                        "result": "refused",
+                                        "reason": (
+                                            "the policy changed since the preview (or is gone); "
+                                            "nothing was written to it. Run restore_config again."
+                                        ),
+                                    }
+                                )
+                                continue
+                            await backend.update_v1_firewall_policy(policy_id, action["payload"])
+                            updated_for_rollback.append((policy_id, action["before"]))
+                            kept = zbf.reset_kept(
+                                await backend.get_v1_firewall_policy(policy_id), action
+                            )
+                            if kept:
+                                raise DiagnosticError(
+                                    f"restore_config: zone policy {action['name']!r} still holds "
+                                    f"{', '.join(kept)} after a full PUT that left it out; the "
+                                    "console did not reset it"
+                                )
+                            applied.append({**action, "result": "updated"})
+                            continue
 
-                        # Resolve wlan -> network and lease -> network refs from
-                        # the saved old id back to a name, then to the live id.
-                        # Falls back to leaving the field alone if the linked
-                        # network isn't in the backup (operator-edited envelope
-                        # or referential drift); the controller will surface
-                        # the broken link via its own error path.
-                        if rtype == "wlans" and "networkconf_id" in payload:
-                            old_id = str(payload["networkconf_id"])
-                            net_name = backup_netid_to_name.get(old_id)
-                            if net_name:
-                                live = await _network_name_to_id()
-                                target = live.get(net_name)
-                                if target:
-                                    payload["networkconf_id"] = target
-                        elif rtype == "dhcp_leases" and "network_id" in payload:
-                            old_id = str(payload["network_id"])
-                            net_name = backup_netid_to_name.get(old_id)
-                            if net_name:
-                                live = await _network_name_to_id()
-                                target = live.get(net_name)
-                                if target:
-                                    payload["network_id"] = target
+                        if action["action"] == "create":
+                            rtype = action["type"]
+                            payload = dict(action["payload"])
 
-                        if rtype in ("wlans", "networks"):
-                            payload = _force_disable_if_redacted(payload, secrets_stripped)
+                            # Networks and groups kept their source ``_id`` in the
+                            # envelope so references to them can be remapped. Drop
+                            # it before sending the payload so we don't try to
+                            # dictate the new id; keep it to record the mapping.
+                            # A network is also pointed at by its legacy_id (a
+                            # lease written before Network 11), so every id the
+                            # source record answered to maps to the new _id.
+                            source_refs: tuple[str, ...] = ()
+                            if rtype in _REFERENCED_TYPES:
+                                source_refs = _source_refs(rtype, payload)
+                                payload.pop("_id", None)
+                            elif rtype == zbf.POLICIES:
+                                # Resolved by name against the site at plan time;
+                                # the body is already in v1 shape with v1 ids.
+                                pass
+                            else:
+                                # Every network or group reference is rewritten to
+                                # the id its target has now. This used to cover a
+                                # WLAN's networkconf_id and a lease's network_id
+                                # only, so a restored firewall rule or port profile
+                                # kept the source network's id: a rule that matched
+                                # nothing and a profile pointing at no VLAN.
+                                payload = _remap_references(rtype, payload, id_maps)
 
-                        record = await _create_by_type(backend, rtype, payload)
-                        created_for_rollback.append((rtype, record))
-                        applied.append({**action, "result": "created", "id": record.get("_id")})
-                        continue
+                            # The controller assigns these to the record it
+                            # creates; the source's values belong to the source.
+                            # A zone policy body is already in v1 shape and is
+                            # sent as the plan built it.
+                            if rtype != zbf.POLICIES:
+                                for key in _CONTROLLER_ASSIGNED:
+                                    payload.pop(key, None)
 
-                    # Unknown action — surface but don't fail the apply.
-                    applied.append({**action, "result": "unknown_action"})
+                            if rtype in ("wlans", "networks"):
+                                payload = _force_disable_if_redacted(payload)
 
-            except UniFiError as exc:
-                logger.exception("restore_config: apply failed")
-                rolled_back = await _rollback()
+                            try:
+                                record = await _create_by_type(backend, rtype, payload)
+                            except CreatedButUnreadError as exc:
+                                # It exists: rollback has to find it by its v1 id.
+                                created_for_rollback.append((rtype, {"external_id": exc.v1_id}))
+                                applied.append(
+                                    {**action, "result": "created", "external_id": exc.v1_id}
+                                )
+                                raise
+                            created_for_rollback.append((rtype, record))
+                            new_id = record.get("_id")
+                            if isinstance(new_id, str):
+                                for source_ref in source_refs:
+                                    id_maps.setdefault(rtype, {})[source_ref] = new_id
+                            applied.append({**action, "result": "created", "id": record.get("_id")})
+                            continue
+
+                        # Unknown action — surface but don't fail the apply.
+                        applied.append({**action, "result": "unknown_action"})
+
+                except UniFiError as exc:
+                    logger.exception("restore_config: apply failed")
+                    if outcome_unknown(exc) and in_flight is not None:
+                        # The write may have landed. Undoing the rest around it
+                        # could leave it on its own (a WLAN whose restored network
+                        # was deleted), so stop and say exactly what is known.
+                        return format_json(
+                            {
+                                "error": (
+                                    f"restore_config stopped: {safe_error(exc)} Nothing was rolled back: "
+                                    f"the {in_flight['action']} of {in_flight['type']} "
+                                    f"{in_flight.get('name')!r} may have been applied. Each "
+                                    "action in partial carries its result (created, updated, "
+                                    "deleted, refused, skipped); check that one with the matching "
+                                    "list tool, then run restore_config again."
+                                ),
+                                "stub_mode": settings.stub_mode,
+                                "controller": controller,
+                                "warnings": warnings,
+                                "partial": applied,
+                                "outcome_unknown": in_flight,
+                                "rolled_back": [],
+                                "rollback_complete": False,
+                            }
+                        )
+                    rolled_back = await _rollback()
+                    return format_json(
+                        {
+                            "error": f"restore_config failed: {safe_error(exc)}",
+                            "stub_mode": settings.stub_mode,
+                            "controller": controller,
+                            "warnings": warnings,
+                            "partial": applied,
+                            "rolled_back": rolled_back,
+                            # Deletes have no undo (no copy is kept), so a restore
+                            # that deleted anything is never fully rolled back.
+                            "rollback_complete": all(
+                                a.get("deleted", a.get("reverted")) is True for a in rolled_back
+                            )
+                            and not any(a.get("result") == "deleted" for a in applied),
+                        }
+                    )
+
+                # A policy refused at confirm changed nothing; say so where the
+                # caller looks first, not only in the per-action list.
+                refused = [a for a in applied if a.get("result") == "refused"]
+                final_warnings = list(warnings) + [
+                    f"Zone policy {a.get('name')!r} ({a.get('source_zone')} -> "
+                    f"{a.get('destination_zone')}) was refused: it changed since the preview, "
+                    "and nothing was written to it. Run restore_config again."
+                    for a in refused
+                ]
                 return format_json(
                     {
-                        "error": f"restore_config failed: {exc}",
-                        "stub_mode": settings.stub_mode,
                         "controller": controller,
-                        "warnings": warnings,
-                        "partial": applied,
-                        "rolled_back": rolled_back,
+                        "warnings": final_warnings,
+                        "applied": applied,
+                        "summary": (
+                            f"applied {len(applied)} action(s) "
+                            f"({sum(1 for a in applied if a.get('result') == 'created')} "
+                            "created, "
+                            f"{sum(1 for a in applied if a.get('result') == 'updated')} "
+                            "updated, "
+                            f"{sum(1 for a in applied if a.get('result') == 'deleted')} "
+                            f"deleted, {len(refused)} refused)"
+                        ),
                     }
                 )
 
-            return format_json(
-                {
-                    "controller": controller,
-                    "warnings": warnings,
-                    "applied": applied,
-                    "summary": (
-                        f"applied {len(applied)} action(s) "
-                        f"({sum(1 for a in applied if a.get('result') == 'created')} "
-                        "created, "
-                        f"{sum(1 for a in applied if a.get('result') == 'deleted')} "
-                        "deleted)"
-                    ),
-                }
-            )
+            return await finish_once_started(_apply)
 
         pending = get_pending_actions().put(
             action="restore_config",
             controller=controller,
             resource={
                 "creates": sum(1 for a in plan if a["action"] == "create"),
+                "updates": sum(1 for a in plan if a["action"] == "update"),
                 "deletes": sum(1 for a in plan if a["action"] == "delete"),
+                "blocked": len(blocked),
                 "warnings": warnings,
+                "not_restored": dict(NOT_INCLUDED),
                 "plan": plan,
             },
             executor=_execute,
@@ -809,4 +1473,4 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         return format_preview_envelope(pending)
 
 
-__all__ = ["BACKUP_SCHEMA", "REDACTED_PASSPHRASE", "register"]
+__all__ = ["BACKUP_SCHEMA", "NOT_INCLUDED", "REDACTED_PASSPHRASE", "register"]

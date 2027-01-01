@@ -6,13 +6,13 @@ draft: false
 
 # `get_access_device`
 
+**Risk tier:** `low` ([what the tiers mean](/mcp-unifi/guides/security/#risk-tiers))
+
 Fetch one Access device's full record by ID.
 
 Side effects: None (read-only).
 
-Same shape as one entry from ``list_access_devices``. Useful for
-checking firmware version, online status, or hub assignment on a
-specific reader.
+Same shape as a ``list_access_devices`` entry.
 
 ## Example
 

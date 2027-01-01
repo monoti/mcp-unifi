@@ -21,7 +21,7 @@ from mcp_unifi.modules.network._common import (
 )
 from mcp_unifi.modules.network._pending import format_preview_envelope, get_pending_actions
 from mcp_unifi.modules.network._verify import verified_update
-from mcp_unifi.redaction import redact
+from mcp_unifi.redaction import marker_refusal, redact
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -36,27 +36,21 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     err = make_err(settings)
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_wlans", mutates=False)
+    @audited("list_wlans", mutates=False, risk="low")
     async def list_wlans(controller: str = "default") -> str:
         """List every WiFi SSID configured on the controller.
 
         Side effects: None (read-only).
 
-        Returns one record per WLAN with ``_id``, ``name``, ``enabled``,
-        ``security``, ``wpa_mode``, ``networkconf_id``, ``is_guest``,
-        ``hide_ssid``, and ``wlan_band``.
-
-        The WPA pre-shared key (``x_passphrase``) is **redacted** to
-        ``"[REDACTED]"``. This tool cannot reveal it, by design — there is no
-        opt-in flag. Tool output routinely lands in transcripts and logs that
-        outlive the request, so a PSK returned here is a PSK disclosed. Read
-        it from the controller UI if you genuinely need it.
+        Returns per WLAN ``_id``, ``name``, ``enabled``, ``security``,
+        ``wpa_mode``, ``networkconf_id``, ``is_guest``, ``hide_ssid`` and
+        ``wlan_band``. The passphrase is always ``"[REDACTED]"``; no option
+        reveals it.
 
         Example: list_wlans(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -68,25 +62,20 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_ap_groups", mutates=False)
+    @audited("list_ap_groups", mutates=False, risk="low")
     async def list_ap_groups(controller: str = "default") -> str:
         """List access-point groups configured on the controller.
 
         Side effects: None (read-only).
 
-        Returns one record per AP group with ``_id``, ``name``,
-        ``attr_hidden_id`` (the built-in "default" group carries
-        ``"default"`` here), ``device_macs``, and ``site_id``.
-
-        Used by ``create_wlan`` to auto-resolve the default AP group when no
-        explicit ``ap_group_ids`` is supplied. Call this directly to inspect
-        which groups exist before creating per-AP-group WLANs.
+        Returns per group ``_id``, ``name``, ``attr_hidden_id`` (``"default"`` on
+        the built-in group), ``device_macs`` and ``site_id``. ``create_wlan``
+        uses the default group when given no ``ap_group_ids``.
 
         Example: list_ap_groups(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -96,7 +85,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=CREATE)
-    @audited("create_wlan", mutates=True)
+    @audited("create_wlan", mutates=True, risk="high")
     async def create_wlan(
         name: BoundedName,
         passphrase: BoundedSecret,
@@ -113,43 +102,27 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Create a WiFi SSID bound to an existing network/VLAN.
 
-        Side effects:
-        - Adds a new WLAN record. Access points start broadcasting the SSID
-          within seconds of the apply.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
-
-        AP-group binding:
-        - UniFi controllers reject ``POST /rest/wlanconf`` with
-          ``api.err.ApGroupMissing`` when ``ap_group_ids`` is absent. When
-          ``ap_group_ids`` is unset, this tool calls ``list_ap_groups`` and
-          uses the controller's "default" group automatically. Pass an
-          explicit list to broadcast only on specific groups.
+        Mutates controller state (``dry_run=True`` previews): APs broadcast the
+        SSID within seconds. With no ``ap_group_ids`` it goes on the default AP
+        group.
 
         Example: create_wlan(name="iot", passphrase="hunter2hunter2", network_id="65f...")
 
         Args:
-            name: SSID broadcast name (e.g. ``"iot"``).
-            passphrase: WPA pre-shared key (8-63 chars). Required unless
+            name: SSID broadcast name.
+            passphrase: WPA pre-shared key (8-63 chars); not needed when
                 ``security="open"``.
-            network_id: ``_id`` of the network/VLAN this SSID lives on. Get
-                it from ``list_networks``.
-            security: ``"wpapsk"`` (default), ``"wpaeap"``, or ``"open"``.
-            wpa_mode: ``"wpa2"`` (default) or ``"wpa3"`` if all clients
-                support it.
-            is_guest: ``True`` isolates clients from each other and the rest
-                of the LAN.
+            network_id: ``_id`` of the SSID's network, from ``list_networks``.
+            security: ``"wpapsk"`` (default), ``"wpaeap"`` or ``"open"``.
+            wpa_mode: ``"wpa2"`` (default) or ``"wpa3"``.
+            is_guest: ``True`` isolates clients from each other and the LAN.
             hide_ssid: ``True`` suppresses SSID broadcast.
-            wlan_band: ``"2g"``, ``"5g"``, ``"6g"``, or ``"both"`` (default).
-            ap_group_ids: List of AP group ``_id`` strings to broadcast on.
-                Empty/None auto-resolves to the controller's "default"
-                group via ``list_ap_groups``.
-            ap_group_mode: ``"all"`` (default) broadcasts on every AP in the
-                listed groups. Matches the controller UI default.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            wlan_band: ``"2g"``, ``"5g"``, ``"6g"`` or ``"both"`` (default).
+            ap_group_ids: AP group ``_id`` values to broadcast on. Empty = the
+                default group.
+            ap_group_mode: ``"all"`` (default): every AP in those groups.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -163,7 +136,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
                 resolved_groups = await resolve_default_ap_group(backend)
             except UniFiError as exc:
                 logger.exception("create_wlan failed", extra={"wlan_name": name})
-                return err(f"failed to resolve default AP group: {exc}")
+                return err(f"failed to resolve default AP group: {safe_error(exc)}")
             if not resolved_groups:
                 return err("no AP groups found on controller; pass ap_group_ids explicitly")
 
@@ -181,6 +154,9 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         }
         if security != "open":
             payload["x_passphrase"] = passphrase
+        refusal = marker_refusal(payload)
+        if refusal:
+            return err(refusal)
         if dry_run:
             return format_json(
                 {
@@ -197,7 +173,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("update_wlan", mutates=True)
+    @audited("update_wlan", mutates=True, risk="high")
     async def update_wlan(
         wlan_id: str,
         updates: dict[str, Any],
@@ -206,39 +182,30 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Patch fields on an existing WiFi SSID.
 
-        Side effects:
-        - Modifies the named WLAN in place. Only fields supplied in
-          ``updates`` change; everything else is preserved.
-        - Changes to ``security``, ``wpa_mode``, or ``x_passphrase`` may
-          disconnect connected clients until they re-authenticate.
-        - Passphrases passed via ``x_passphrase`` are redacted in the
-          response.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): only the keys in
+        ``updates`` change. A new ``security``, ``wpa_mode`` or ``x_passphrase``
+        can disconnect clients until they re-authenticate; the passphrase is
+        redacted in the response.
 
-        Verified write: after applying, the WLAN is re-read from the
-        controller and the response carries a ``verification`` block listing
-        ``persisted_fields``, ``unchanged_fields`` (already correct before
-        the write), ``dropped_fields`` (silently discarded by the
-        controller), ``coerced_fields`` (stored with a different value or
-        type), and ``unverifiable_fields``. ``x_passphrase`` is always
-        unverifiable because it reads back redacted. A response with
-        ``verified: false`` and ``mutation_applied: true`` means the
-        controller accepted the write but did not store it exactly — that is
-        **not a rollback**, and the record may be in a mixed state.
+        Verified write: the record is re-read and the response carries a
+        ``verification`` block (``persisted_fields``, ``unchanged_fields``,
+        ``dropped_fields``, ``coerced_fields``, ``unverifiable_fields``).
+        ``verified: false`` with ``mutation_applied: true`` means the controller
+        accepted but did not store the change exactly: not a rollback, and the
+        record may be half changed. ``x_passphrase`` is always unverifiable.
 
         Example: update_wlan(wlan_id="65f...", updates={"enabled": False})
 
         Args:
             wlan_id: The ``_id`` from ``list_wlans``.
-            updates: Partial WLAN record. Common keys: ``name``, ``enabled``,
-                ``x_passphrase``, ``wpa_mode``, ``hide_ssid``, ``wlan_band``,
-                ``is_guest``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            updates: Partial WLAN record: ``name``, ``enabled``, ``x_passphrase``,
+                ``wpa_mode``, ``hide_ssid``, ``wlan_band``, ``is_guest``.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
+        refusal = marker_refusal(updates)
+        if refusal:
+            return err(refusal)
         if dry_run:
             return format_json(
                 {
@@ -271,35 +238,29 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=DESTRUCTIVE)
-    @audited("delete_wlan", mutates=True)
+    @audited("delete_wlan", mutates=True, risk="critical")
     async def delete_wlan(
         wlan_id: str,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
-        """Preview deletion of a WiFi SSID.
+        """Delete a WiFi SSID, after the person approves or a token is confirmed.
 
-        v0.7.0: this tool no longer deletes on its own. It returns a preview
-        envelope with a ``token``; call ``confirm_destructive_action(token)``
-        to commit the delete. Tokens expire after 5 minutes.
+        Approval: by default (``MCP_UNIFI_APPROVAL=token``) it deletes nothing
+        and returns a preview ``token`` for ``confirm_destructive_action``
+        (expires in 5 minutes). With ``MCP_UNIFI_APPROVAL=elicit`` the server
+        asks the person and deletes in this call only once they approve.
+        ``dry_run=True`` returns ``would_delete`` with no token.
 
-        Side effects:
-        - None until ``confirm_destructive_action`` runs against the token.
-        - On confirm: removes the WLAN record. APs stop broadcasting the
-          SSID within seconds. Connected wireless clients on this SSID are
-          immediately disconnected.
-        - ``dry_run=True`` returns the legacy ``would_delete`` envelope with
-          no token — purely informational, no commit step possible.
+        When run: APs stop broadcasting it within seconds and its clients
+        disconnect at once.
 
         Example: delete_wlan(wlan_id="65f...")
 
         Args:
             wlan_id: The ``_id`` from ``list_wlans``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: ``True`` skips token generation and returns the legacy
-                ``{"dry_run": true, ...}`` envelope. ``False`` (default)
-                generates a preview token that must be confirmed.
+            controller: Name of the UniFi controller to target.
+            dry_run: True returns ``would_delete`` only, with no token.
         """
         if dry_run:
             return format_json(

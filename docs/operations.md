@@ -18,8 +18,9 @@ Contents:
 4. [Error budget](#4-error-budget)
 5. [What pages a human, and what does not](#5-what-pages-a-human-and-what-does-not)
 6. [Latency distribution](#6-latency-distribution)
-7. [Cost per tool call](#7-cost-per-tool-call)
-8. [Example collector configuration](#8-example-collector-configuration)
+7. [Client sessions after a restart](#7-client-sessions-after-a-restart)
+8. [Cost per tool call](#8-cost-per-tool-call)
+9. [Example collector configuration](#9-example-collector-configuration)
 
 ---
 
@@ -35,7 +36,7 @@ actually waits for.
 | `mcp.tool.name` | string | always | Which tool was called |
 | `mcp.tool.mutates` | bool | always | Was this a write attempt |
 | `mcp.tool.dry_run` | bool | the tool has a preview mode and the caller passed the flag | Was the change previewed or applied |
-| `mcp.tool.denied_by` | string | the call was refused | Which control refused it: `readonly` or `scope` |
+| `mcp.tool.denied_by` | string | the call was refused | Which control refused it: `readonly`, `scope`, `policy`, `schema`, `approval` or `audit` |
 | `mcp.tool.controller` | string | always | Which named controller it was routed to |
 | `mcp.tool.client_id` | string | HTTP transport with auth enabled | Which caller |
 | `mcp.tool.outcome` | string | always | `ok`, `error`, or `refused` |
@@ -59,13 +60,23 @@ meaningless in a backend that mixed them.
 ### Three outcomes, not two
 
 `outcome=refused` is separate from `outcome=error` on purpose. A refusal is not
-a failure: the server worked correctly and declined. The audit log conflates
-them under `success: false` for backward compatibility with logs already on
-disk, and that asymmetry is deliberate and documented in the audit module. A
-span has no history to preserve, so it splits them, and the SLOs below depend on
-the split: refusals must not consume an availability error budget.
+a failure: the server worked correctly and declined. The audit log records both
+as `success: false` for backward compatibility with logs already on disk, and
+tells them apart with `denied_by`. A span has no history to preserve, so it
+splits them, and the SLOs below depend on the split: refusals must not consume
+an availability error budget.
 
-`outcome=ok` means the tool returned a successful result. A formatted controller error envelope produces `outcome=error` and `success: false`. Refusals retain their separate trace outcome. Real writes also require durable prewrite audit and journal consumption; completion persistence failure reports an uncertain outcome and blocks later writes. See [Operating the hardened fork](hardening-operations.md).
+`outcome=ok` follows the audit log's `success` exactly: the tool returned a
+result. `outcome=error` means it raised or returned the error envelope (the
+controller rejected the request, a composite step failed, an id was not found),
+the same calls whose MCP result says `isError: true`. Before 0.36.0 a returned
+error envelope was `outcome=ok`. Both kinds of `outcome=error` still count as
+served for SLO 1: the caller got a response.
+
+Refusals keep their separate trace outcome. A real write also needs a durable
+prewrite audit record and journal consumption. If the completion record cannot
+be stored, the server reports an uncertain outcome and blocks later writes. See
+[Operating the hardened fork](hardening-operations.md).
 
 ### What is deliberately not on a span
 
@@ -98,11 +109,22 @@ Tracing is off unless you ask for it, and the OpenTelemetry SDK is not a
 dependency of this server.
 
 ```bash
-pip install 'mcp-unifi[otel]'
+pip install 'mcp-unifi[otel] @ git+https://github.com/monoti/mcp-unifi'
 export MCP_UNIFI_OTEL_ENABLED=true
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://collector.internal:4318
 opentelemetry-instrument mcp-unifi
 ```
+
+This project is not published on PyPI, and the package named `mcp-unifi` that
+PyPI does host is an unrelated project by another author, so installing that
+bare name from PyPI would install someone else's code. Install from this
+repository's git URL as above.
+
+The `otel` extra installs the OpenTelemetry API, SDK and OTLP/HTTP exporter
+that `pyproject.toml` lists for it. The `opentelemetry-instrument` launcher is
+not among them; it is a separate OpenTelemetry package, so install it
+yourself if you use that command, or configure a tracer provider in your own
+entrypoint.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -117,14 +139,22 @@ configure a provider in your own entrypoint.
 ### How "optional" is enforced, precisely
 
 Stated carefully because the imprecise version would be wrong:
-`opentelemetry-api` **is** already present in `requirements.lock`, pinned at
-1.44.0, because `fastmcp-slim` depends on it. The API on its own is inert:
+`opentelemetry-api` **is** already present in `requirements.lock`, because
+`fastmcp-slim` depends on it. The API on its own is inert:
 without an SDK-installed tracer provider it hands back a no-op tracer that
 creates no real spans and exports nothing.
 
 What the `otel` extra adds, and what a default install genuinely does not have,
 is the **SDK** and the **OTLP exporter**. Neither is in `requirements.in`,
 `requirements.lock`, or the `[project] dependencies` table.
+
+**In the published container image.** The image installs `requirements.lock`
+and the package itself without extras, so it has the API and nothing else, and
+its runtime stage removes `pip`. Setting `MCP_UNIFI_OTEL_ENABLED=true` there
+makes the server log `OpenTelemetry tracing enabled`, but the spans it creates
+are non-recording and nothing is exported. To trace from a container you have
+to build your own image that installs the `otel` extra; this project does not
+publish one.
 
 On top of that:
 
@@ -166,7 +196,7 @@ container with one replica, no failover, sharing a host with everything else in
 a homelab, and it can never be more available than the gateway it talks to. A
 UniFi gateway firmware update reboots the controller for several minutes;
 99.99% is 4 minutes 19 seconds of budget for a whole month, so one routine
-firmware reboot would exhaust the year's budget in a single evening. A target
+firmware reboot would exhaust the month's budget in a single evening. A target
 that a normal maintenance action breaks is not an objective, it is a
 decoration.
 
@@ -375,7 +405,7 @@ file. A Linux container on other hardware will differ; rerun the script there.
 Two things in that table are worth noticing.
 
 `list_devices` is the slowest at every percentile, and it is also the tool with
-the largest response record (section 7). The server's overhead tracks payload
+the largest response record (section 8). The server's overhead tracks payload
 size, which is what you would expect when the dominant costs are a redaction
 walk and two JSON serialisations over the same structure.
 
@@ -457,8 +487,11 @@ first. Those issue more than one request by construction, and the count varies
 with the payload. Measuring them properly needs per-endpoint mocks rather than a
 catch-all, which is worth doing and is not done here.
 
-Every write in this server rides the private UniFi surface (`/rest/*`,
-`/cmd/*`, `/set/*`) rather than the documented integration API. That is a
+Most Network writes ride the private UniFi surface (`/rest/*`, `/cmd/*`,
+`/set/*`) rather than the documented Integration API. The exceptions are zone
+policy writes, which use the Integration API only (ADR 0009), and network and
+WLAN writes, which use it where they map onto it (ADR 0008). That last path also
+adds a site lookup and a private list read per write. The private surface is a
 compatibility risk, not a cost one, but it is the same set of endpoints these
 counts are taken against, so a firmware change can move both at once.
 
@@ -478,7 +511,8 @@ throughput is the controller, not this container.
 
 Worth stating explicitly because MCP servers on this fleet have leaked before,
 badly enough to be worth a memory note of its own: the historical leak was in
-per-session state, and the current protocol revision removed sessions entirely.
+per-session state. The HTTP transport here still keeps sessions. This measurement
+counts calls, not sessions opened and closed, so it says nothing about those.
 Steady-state RSS with no growth over a few thousand calls is the evidence that
 the tool path itself holds nothing.
 
@@ -504,6 +538,11 @@ bytes per record, mean 1,105 bytes**. Per tool, median bytes per record:
 | `list_wlans` | 476 |
 | `list_firewall_rules` | 465 |
 
+The table was measured on audit schema 1. Schema 2 adds `event_id`,
+`operation_id`, `chain_start`, `prev_hash` and `hash` (ADR 0011): a fixed
+**278 bytes per record** on the stub, so add that to every row. The `approved_by`
+field (ADR 0014) adds 21 bytes more, 30 on a change a person approved.
+
 At roughly 1 KB per call, 10,000 tool calls is about 10 MB. A chatty agent
 polling `list_clients` every minute writes on the order of 1 MB a day.
 
@@ -528,7 +567,7 @@ extra is not installed; everything else runs with the normal dev dependencies.
 
 ---
 
-## 8. Example collector configuration
+## 9. Example collector configuration
 
 **This is an example, not a supported deployment.** It is self-contained, it is
 not tested in CI, and it is here so you have somewhere to start rather than

@@ -21,11 +21,40 @@ from collections import defaultdict, deque
 from typing import Any
 
 from mcp_unifi.clients.errors import DiagnosticError
+from mcp_unifi.clients.mac import normalize_mac, same_mac
+from mcp_unifi.clients.stats_shape import (
+    GATEWAY_TYPES,
+    shape_speedtest_results,
+    shape_top_talkers,
+)
+from mcp_unifi.clients.zone_firewall_stubs import ZoneFirewallStubState
 from mcp_unifi.models import UniFiRecord
 
+#: The stub site's ``site_id``. Network 11 stores it as a UUID string.
+SITE_ID = "5b0c1d2e-3f40-4a51-8b62-7c83d94ea5f6"
 
-def _oid() -> str:
-    """24-character hex string in the shape of a Mongo ObjectId."""
+# Fixed ids for the records other seeds point at, so tests stay deterministic.
+# On Network 11 every ``_id`` is a UUID, and networks and WLANs keep their old
+# 24-hex ObjectId as ``legacy_id`` (LIVE-ID-SHAPES, probed 2026-11-27).
+_NET_DEFAULT_ID = "88a83e2a-5611-4d56-9a4e-4dc5d6cd2f43"
+_NET_DEFAULT_LEGACY_ID = "6a0525dd18ec98252c8a08cc"
+_NET_WAN_ID = "c1a2b3d4-0e1f-4a2b-9c3d-4e5f6a7b8c9d"
+_NET_WAN_LEGACY_ID = "6a0525dd18ec98252c8a08cd"
+_WLAN_HOME_ID = "4f1e2d3c-5b6a-4978-8a9b-0c1d2e3f4a5b"
+_WLAN_HOME_LEGACY_ID = "6a0525dd18ec98252c8a08ce"
+_AP_GROUP_DEFAULT_ID = "e214de6d-20bc-4237-866b-5a65d5901460"
+_ZONE_LAN_ID = "9add6b63-aca0-4331-be66-83f6c01e126e"
+_ZONE_WAN_ID = "d7e8f9a0-1b2c-4d3e-8f4a-5b6c7d8e9f0a"
+_SETTING_GUEST_ACCESS_ID = "e2f3a4b5-6c7d-4e8f-9a0b-1c2d3e4f5a6b"
+
+
+def _uid() -> str:
+    """A UUID string, the shape Network 11 gives every record ``_id``."""
+    return str(uuid.uuid4())
+
+
+def _legacy_id() -> str:
+    """24-character hex string in the shape of a Mongo ObjectId (``legacy_id``)."""
     return uuid.uuid4().hex[:24]
 
 
@@ -41,7 +70,7 @@ def _ts() -> int:
 def _seed_devices() -> list[UniFiRecord]:
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "mac": "f4:e2:c6:00:00:01",
             "type": "ugw",
             "model": "UCGFiber",
@@ -68,7 +97,7 @@ def _seed_devices() -> list[UniFiRecord]:
             ],
         },
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "mac": "f4:e2:c6:00:00:02",
             "type": "uap",
             "model": "U7Pro",
@@ -99,7 +128,7 @@ def _seed_devices() -> list[UniFiRecord]:
             },
         },
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "mac": "f4:e2:c6:00:00:03",
             "type": "usw",
             "model": "USW24PoE",
@@ -123,7 +152,9 @@ def _seed_devices() -> list[UniFiRecord]:
 def _seed_networks() -> list[UniFiRecord]:
     return [
         {
-            "_id": _oid(),
+            "_id": _NET_DEFAULT_ID,
+            "legacy_id": _NET_DEFAULT_LEGACY_ID,
+            "firewall_zone_id": _ZONE_LAN_ID,
             "name": "Default",
             "purpose": "corporate",
             "vlan_enabled": False,
@@ -133,7 +164,7 @@ def _seed_networks() -> list[UniFiRecord]:
             "dhcpd_start": "192.168.1.100",
             "dhcpd_stop": "192.168.1.200",
             "domain_name": "localdomain",
-            "site_id": "default",
+            "site_id": SITE_ID,
             "enabled": True,
             # IPv6 keys mirror a real UCG-Fiber LAN networkconf record so the
             # IPv6 tools have plausible state to read-modify-write offline.
@@ -144,11 +175,12 @@ def _seed_networks() -> list[UniFiRecord]:
             "dhcpdv6_dns_auto": True,
         },
         {
-            "_id": _oid(),
+            "_id": _NET_WAN_ID,
+            "legacy_id": _NET_WAN_LEGACY_ID,
             "name": "Internet 1",
             "purpose": "wan",
             "attr_no_delete": True,
-            "site_id": "default",
+            "site_id": SITE_ID,
             "enabled": True,
             # IPv6 keys mirror a real UCG-Fiber WAN networkconf record with
             # DHCPv6 prefix delegation enabled (the live gateway state). A LAN
@@ -170,7 +202,8 @@ def _seed_networks() -> list[UniFiRecord]:
 def _seed_wlans(network_id: str) -> list[UniFiRecord]:
     return [
         {
-            "_id": _oid(),
+            "_id": _WLAN_HOME_ID,
+            "legacy_id": _WLAN_HOME_LEGACY_ID,
             "name": "Home",
             "enabled": True,
             "security": "wpapsk",
@@ -187,7 +220,7 @@ def _seed_wlans(network_id: str) -> list[UniFiRecord]:
 def _seed_firewall_rules() -> list[UniFiRecord]:
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "name": "Allow established/related",
             "ruleset": "WAN_IN",
             "rule_index": 2000,
@@ -210,15 +243,15 @@ def _seed_firewall_zones() -> list[UniFiRecord]:
     """
     return [
         {
-            "_id": _oid(),
+            "_id": _ZONE_LAN_ID,
             "name": "LAN",
             "zone_key": "lan",
             "default_zone": True,
             "attr_no_edit": True,
-            "network_ids": [],
+            "network_ids": [_NET_DEFAULT_ID],
         },
         {
-            "_id": _oid(),
+            "_id": _ZONE_WAN_ID,
             "name": "WAN",
             "zone_key": "wan",
             "default_zone": True,
@@ -249,7 +282,7 @@ def _seed_firewall_policies(zones: list[UniFiRecord]) -> list[UniFiRecord]:
     }
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "name": "Allow Return Traffic",
             "action": "ALLOW",
             "enabled": True,
@@ -283,18 +316,18 @@ def _seed_firewall_groups() -> list[UniFiRecord]:
     """
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "name": "RFC1918",
             "group_type": "address-group",
             "group_members": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
-            "site_id": "default",
+            "site_id": SITE_ID,
         },
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "name": "Web Ports",
             "group_type": "port-group",
             "group_members": ["80", "443"],
-            "site_id": "default",
+            "site_id": SITE_ID,
         },
     ]
 
@@ -309,7 +342,7 @@ def _seed_routes() -> list[UniFiRecord]:
     """
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "name": "Lab subnet via firewall",
             "type": "static-route",
             "static-route_network": "10.99.0.0/24",
@@ -317,7 +350,7 @@ def _seed_routes() -> list[UniFiRecord]:
             "static-route_distance": 1,
             "static-route_type": "nexthop-route",
             "enabled": True,
-            "site_id": "default",
+            "site_id": SITE_ID,
         },
     ]
 
@@ -332,7 +365,7 @@ def _seed_traffic_rules() -> list[UniFiRecord]:
     """
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "action": "BLOCK",
             "matching_target": "INTERNET",
             "target_devices": [],
@@ -352,7 +385,7 @@ def _seed_traffic_routes() -> list[UniFiRecord]:
     """
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "matching_target": "DOMAIN",
             "domains": [{"domain": "example.com", "port_ranges": [], "ports": []}],
             "next_hop": "",
@@ -375,7 +408,7 @@ def _seed_content_filters(network_id: str) -> list[UniFiRecord]:
     """
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "name": "adblock",
             "enabled": True,
             "categories": ["ADVERTISEMENT"],
@@ -409,11 +442,11 @@ def _seed_ap_groups() -> list[UniFiRecord]:
     """
     return [
         {
-            "_id": _oid(),
+            "_id": _AP_GROUP_DEFAULT_ID,
             "name": "Default",
             "attr_hidden_id": "default",
             "device_macs": ["f4:e2:c6:00:00:02"],
-            "site_id": "default",
+            "site_id": SITE_ID,
         },
     ]
 
@@ -421,17 +454,17 @@ def _seed_ap_groups() -> list[UniFiRecord]:
 def _seed_port_profiles() -> list[UniFiRecord]:
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "name": "All",
-            "site_id": "default",
+            "site_id": SITE_ID,
             "native_networkconf_id": "",
             "forward": "all",
             "poe_mode": "auto",
         },
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "name": "Disabled",
-            "site_id": "default",
+            "site_id": SITE_ID,
             "forward": "disabled",
             "poe_mode": "off",
         },
@@ -445,14 +478,19 @@ def _seed_clients() -> list[UniFiRecord]:
     wireless and wired clients, with signal/satisfaction populated only for
     wireless. Last-seen timestamps fan out across the past day so callers can
     test recency filters meaningfully.
+
+    Every seed client carries a name, so each also carries ``noted: true``:
+    the controller sets that flag on a record with a name or a note (a UI
+    rename on Network 11.0.99 flipped it alongside ``name``, issue #219).
     """
     now = _ts()
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "mac": "aa:bb:cc:00:00:01",
             "hostname": "petes-laptop",
             "name": "Pete's MacBook",
+            "noted": True,
             "ip": "192.168.1.101",
             "is_wired": False,
             "blocked": False,
@@ -473,10 +511,11 @@ def _seed_clients() -> list[UniFiRecord]:
             "first_seen": now - 14523,
         },
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "mac": "aa:bb:cc:00:00:02",
             "hostname": "iphone-15",
             "name": "iPhone 15",
+            "noted": True,
             "ip": "192.168.1.102",
             "is_wired": False,
             "blocked": False,
@@ -497,10 +536,11 @@ def _seed_clients() -> list[UniFiRecord]:
             "first_seen": now - 86342,
         },
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "mac": "aa:bb:cc:00:00:03",
             "hostname": "nas",
             "name": "Synology NAS",
+            "noted": True,
             "ip": "192.168.1.10",
             "is_wired": True,
             "blocked": False,
@@ -514,10 +554,11 @@ def _seed_clients() -> list[UniFiRecord]:
             "first_seen": now - 2580412,
         },
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "mac": "aa:bb:cc:00:00:04",
             "hostname": "echo-dot",
             "name": "Echo Dot",
+            "noted": True,
             "ip": "192.168.1.150",
             "is_wired": False,
             "blocked": False,
@@ -540,8 +581,12 @@ def _seed_clients() -> list[UniFiRecord]:
     ]
 
 
-def _seed_dhcp_leases(network_id: str) -> list[UniFiRecord]:
+def _seed_dhcp_leases(network: UniFiRecord) -> list[UniFiRecord]:
     """Static DHCP reservations.
+
+    On Network 11 a reservation's ``network_id`` is the network's ``legacy_id``
+    (24-hex), while ``last_connection_network_id`` is its UUID ``_id``. A user
+    record has no ``legacy_id`` of its own.
 
     UniFi stores fixed leases on the ``user`` object with
     ``use_fixedip=true``. The seed list intentionally mirrors that shape so
@@ -549,13 +594,14 @@ def _seed_dhcp_leases(network_id: str) -> list[UniFiRecord]:
     """
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "mac": "aa:bb:cc:00:00:03",
             "name": "Synology NAS",
             "hostname": "nas",
             "use_fixedip": True,
             "fixed_ip": "192.168.1.10",
-            "network_id": network_id,
+            "network_id": network["legacy_id"],
+            "last_connection_network_id": network["_id"],
             "noted": True,
         },
     ]
@@ -564,7 +610,7 @@ def _seed_dhcp_leases(network_id: str) -> list[UniFiRecord]:
 def _seed_port_forwards() -> list[UniFiRecord]:
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "name": "HTTPS to NAS",
             "enabled": True,
             "src": "any",
@@ -581,7 +627,7 @@ def _seed_events() -> list[UniFiRecord]:
     now = _ts()
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "time": now - 60,
             "datetime": "stub",
             "key": "EVT_LU_Connected",
@@ -589,7 +635,7 @@ def _seed_events() -> list[UniFiRecord]:
             "subsystem": "wlan",
         },
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "time": now - 3600,
             "datetime": "stub",
             "key": "EVT_GW_WANConnected",
@@ -603,7 +649,7 @@ def _seed_alarms() -> list[UniFiRecord]:
     now = _ts()
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "time": now - 7200,
             "datetime": "stub",
             "archived": False,
@@ -612,6 +658,97 @@ def _seed_alarms() -> list[UniFiRecord]:
             "subsystem": "lan",
         },
     ]
+
+
+def _seed_ips_rows() -> tuple[list[UniFiRecord], list[UniFiRecord]]:
+    """Raw IPS rows in the two v2 shapes ``list_threat_detections`` reads.
+
+    ``traffic-flows`` rows (ports, signature, action) and
+    ``system-log/threat-alert`` rows (alert key, ``SRC_IP`` / ``DST_IP``
+    parameters), shaped like :mod:`mcp_unifi.clients.system_log` documents.
+    The second alert repeats the first flow, so the merge has a duplicate to
+    drop; the third is a honeypot hit that only the alert log carries.
+    Local ends are the seeded stub clients; remote ends are documentation
+    ranges, never a real network's.
+    """
+    now_ms = _ts() * 1000
+    flows: list[UniFiRecord] = [
+        {
+            "id": "stubflow0000000000000001",
+            "time": now_ms - 5 * 60_000,
+            "action": "blocked",
+            "direction": "outgoing",
+            "protocol": "TCP",
+            "risk": "high",
+            "source": {
+                "ip": "192.168.1.10",
+                "port": 51514,
+                "mac": "aa:bb:cc:00:00:03",
+                "client_name": "Synology NAS",
+            },
+            "destination": {"ip": "198.51.100.23", "port": 443},
+            "policies": [
+                {
+                    "type": "INTRUSION_PREVENTION",
+                    "name": "ET CINS Active Threat Intelligence Poor Reputation IP",
+                    "ips_category": "CIARMY",
+                }
+            ],
+            "ips": {
+                "signature": "ET CINS Active Threat Intelligence Poor Reputation IP group 42",
+                "signature_id": 2403341,
+                "category_name": "ciarmy",
+            },
+        },
+    ]
+    alerts: list[UniFiRecord] = [
+        {
+            "id": "stubalert000000000000001",
+            "timestamp": now_ms - 50 * 60_000,
+            "category": "SECURITY",
+            "subcategory": "SECURITY_INTRUSION_PREVENTION",
+            "event": "THREAT_DETECTED",
+            "key": "THREAT_DETECTED_V3",
+            "severity": "MEDIUM",
+            "title_raw": "Threat Detected",
+            "message_raw": (
+                "A network intrusion attempt from {SRC_IP} to {DST_IP} has been detected."
+            ),
+            "parameters": {
+                "SRC_IP": {"id": "203.0.113.77", "name": "203.0.113.77"},
+                "DST_IP": {"id": "192.168.1.102", "name": "192.168.1.102"},
+            },
+        },
+        {
+            "id": "stubalert000000000000002",
+            "timestamp": now_ms - 5 * 60_000 + 1_000,
+            "category": "SECURITY",
+            "subcategory": "SECURITY_INTRUSION_PREVENTION",
+            "event": "THREAT_BLOCKED",
+            "key": "THREAT_BLOCKED_V3",
+            "severity": "HIGH",
+            "title_raw": "Threat Detected and Blocked",
+            "parameters": {
+                "SRC_IP": {"id": "192.168.1.10", "name": "192.168.1.10"},
+                "DST_IP": {"id": "198.51.100.23", "name": "198.51.100.23"},
+            },
+        },
+        {
+            "id": "stubalert000000000000003",
+            "timestamp": now_ms - 3 * 3_600_000,
+            "category": "SECURITY",
+            "subcategory": "SECURITY_HONEYPOT",
+            "event": "HONEYPOT_HIT_DETECTED",
+            "key": "HONEYPOT_HIT_DETECTED_V2",
+            "severity": "HIGH",
+            "title_raw": "Honeypot Triggered",
+            "parameters": {
+                "CLIENT": {"id": "aa:bb:cc:00:00:04", "name": "Echo Dot"},
+                "DST_IP": {"id": "192.168.1.250", "name": "192.168.1.250"},
+            },
+        },
+    ]
+    return flows, alerts
 
 
 def _seed_health() -> list[UniFiRecord]:
@@ -636,6 +773,35 @@ def _seed_health() -> list[UniFiRecord]:
     ]
 
 
+#: Predefined mDNS service codes as listed on a live UCG-Fiber (Network 11.0.99).
+STUB_MDNS_PREDEFINED_CODES: tuple[str, ...] = (
+    "amazon_devices",
+    "android_tv_remote",
+    "apple_airDrop",
+    "apple_airPlay",
+    "apple_file_sharing",
+    "apple_iChat",
+    "apple_iTunes",
+    "aqara",
+    "bose",
+    "dns_service_discovery",
+    "ftp_servers",
+    "google_chromecast",
+    "homeKit",
+    "matter_network",
+    "philips_hue",
+    "printers",
+    "roku",
+    "scanners",
+    "sonos",
+    "spotify_connect",
+    "ssh_servers",
+    "time_capsule",
+    "web_servers",
+    "windows_file_sharing_samba",
+)
+
+
 def _seed_settings(default_network_id: str) -> dict[str, UniFiRecord]:
     """Seed per-key controller settings.
 
@@ -647,9 +813,9 @@ def _seed_settings(default_network_id: str) -> dict[str, UniFiRecord]:
     """
     return {
         "guest_access": {
-            "_id": "6a0525dd18ec98252c8a08ba",
+            "_id": _SETTING_GUEST_ACCESS_ID,
             "key": "guest_access",
-            "site_id": "default",
+            "site_id": SITE_ID,
             "portal_enabled": True,
             "auth": "none",
             "expire": 480,
@@ -663,9 +829,9 @@ def _seed_settings(default_network_id: str) -> dict[str, UniFiRecord]:
             "facebook_wifi_enabled": None,
         },
         "ips": {
-            "_id": _oid(),
+            "_id": _uid(),
             "key": "ips",
-            "site_id": "default",
+            "site_id": SITE_ID,
             "ips_mode": "off",
             "enabled_categories": [],
             "enabled_networks": [default_network_id],
@@ -677,10 +843,24 @@ def _seed_settings(default_network_id: str) -> dict[str, UniFiRecord]:
             "memory_optimized": True,
             "advanced_filtering_preference": "manual",
         },
+        "mdns": {
+            # Shape probed read-only on a UCG-Fiber, Network 11.0.99
+            # (2026-12-05): GET /rest/setting/mdns. Mode "auto" with every
+            # predefined service listed and no custom services. On Network 11
+            # enabled_for here only mirrors the v2 global network config.
+            "_id": _uid(),
+            "key": "mdns",
+            "site_id": SITE_ID,
+            "mode": "auto",
+            "enabled_for": "none",
+            "enabled_for_network_ids": [],
+            "predefined_services": [{"code": c} for c in STUB_MDNS_PREDEFINED_CODES],
+            "custom_services": [],
+        },
         "teleport": {
-            "_id": _oid(),
+            "_id": _uid(),
             "key": "teleport",
-            "site_id": "default",
+            "site_id": SITE_ID,
             "enabled": False,
         },
     }
@@ -697,7 +877,7 @@ def _seed_speedtest_results() -> list[UniFiRecord]:
     now = _ts()
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "time": (now - 86400) * 1000,
             "xput_up": 1820.5,
             "xput_upload": 1820.5,
@@ -760,7 +940,7 @@ def _seed_sessions() -> list[UniFiRecord]:
     now = _ts()
     return [
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "mac": "aa:bb:cc:00:00:01",
             "hostname": "petes-laptop",
             "name": "Pete's MacBook",
@@ -775,7 +955,7 @@ def _seed_sessions() -> list[UniFiRecord]:
             "satisfaction": 96,
         },
         {
-            "_id": _oid(),
+            "_id": _uid(),
             "mac": "aa:bb:cc:00:00:02",
             "hostname": "iphone-15",
             "name": "iPhone 15",
@@ -814,6 +994,8 @@ class StubState:
         self.firewall_groups: list[UniFiRecord] = _seed_firewall_groups()
         self.firewall_zones: list[UniFiRecord] = _seed_firewall_zones()
         self.firewall_policies: list[UniFiRecord] = _seed_firewall_policies(self.firewall_zones)
+        # Integration API (v1) zone policies; starts on legacy rulesets.
+        self.zone_firewall = ZoneFirewallStubState()
         self.routes: list[UniFiRecord] = _seed_routes()
         self.traffic_rules: list[UniFiRecord] = _seed_traffic_rules()
         self.traffic_routes: list[UniFiRecord] = _seed_traffic_routes()
@@ -822,16 +1004,24 @@ class StubState:
         self.port_profiles: list[UniFiRecord] = _seed_port_profiles()
         self.ap_groups: list[UniFiRecord] = _seed_ap_groups()
         self.clients: list[UniFiRecord] = _seed_clients()
-        self.dhcp_leases: list[UniFiRecord] = _seed_dhcp_leases(default_net_id)
+        self.dhcp_leases: list[UniFiRecord] = _seed_dhcp_leases(self.networks[0])
         self.port_forwards: list[UniFiRecord] = _seed_port_forwards()
         self.events: list[UniFiRecord] = _seed_events()
         self.alarms: list[UniFiRecord] = _seed_alarms()
+        self.ips_flows, self.threat_alerts = _seed_ips_rows()
         self.health: list[UniFiRecord] = _seed_health()
         self.speedtest_results: list[UniFiRecord] = _seed_speedtest_results()
         self.sysinfo: UniFiRecord = _seed_sysinfo()
         self.anomalies: list[UniFiRecord] = _seed_anomalies()
         self.sessions: list[UniFiRecord] = _seed_sessions()
         self.settings: dict[str, UniFiRecord] = _seed_settings(default_net_id)
+        # v2 ``global/config/network`` (Network 11). Shape from the live probe.
+        self.global_network_config: UniFiRecord = {
+            "mdns_enabled_for": "none",
+            "mdns_enabled_for_network_ids": [],
+            "igmp_snooping_for": "none",
+            "igmp_snooping_for_network_ids": [],
+        }
         self.audit_log: list[UniFiRecord] = []  # records of block/unblock/reconnect/etc.
         # Failure-injection queue: maps method name to a FIFO deque of
         # exceptions to raise on subsequent calls. Used by property tests
@@ -866,12 +1056,13 @@ class StubState:
 
     def find_device_by_mac(self, mac: str) -> UniFiRecord | None:
         for d in self.devices:
-            if d.get("mac") == mac:
+            if same_mac(d.get("mac"), mac):
                 return d
         return None
 
     def update_device(self, device_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
         """Merge ``patch`` into the device record matching ``device_id``."""
+        self._check_failure("update_device")
         for dev in self.devices:
             if dev.get("_id") == device_id:
                 dev.update(patch)
@@ -887,6 +1078,7 @@ class StubState:
         return None
 
     def restart_device(self, mac: str) -> bool:
+        self._check_failure("restart_device")
         dev = self.find_device_by_mac(mac)
         if dev is None:
             return False
@@ -894,7 +1086,29 @@ class StubState:
         self.audit_log.append({"action": "restart_device", "mac": mac, "ts": _ts()})
         return True
 
+    #: MACs whose stub upgrade never completes (the device stays on its old
+    #: version), so tests can drive the rolling-update job into a timeout.
+    stuck_upgrades: set[str]
+
+    def upgrade_device(self, mac: str) -> bool:
+        """Install the offered firmware at once: the stub has no reboot window."""
+        self._check_failure("upgrade_device")
+        dev = self.find_device_by_mac(mac)
+        if dev is None:
+            return False
+        self.audit_log.append({"action": "upgrade_device", "mac": mac, "ts": _ts()})
+        if str(dev.get("mac", "")).lower() in getattr(self, "stuck_upgrades", set()):
+            return True
+        target = dev.get("upgrade_to_firmware")
+        if target:
+            dev["version"] = target
+        dev["upgradable"] = False
+        dev.pop("upgrade_to_firmware", None)
+        dev["state"] = 1
+        return True
+
     def locate_device(self, mac: str, on: bool) -> bool:
+        self._check_failure("locate_device")
         dev = self.find_device_by_mac(mac)
         if dev is None:
             return False
@@ -911,6 +1125,7 @@ class StubState:
         poe_mode: str | None = None,
         portconf_id: str | None = None,
     ) -> UniFiRecord | None:
+        self._check_failure("set_port_state")
         dev = self.find_device_by_mac(device_mac)
         if dev is None:
             return None
@@ -941,8 +1156,9 @@ class StubState:
     def create_network(self, payload: dict[str, Any]) -> UniFiRecord:
         self._check_failure("create_network")
         record: UniFiRecord = {
-            "_id": _oid(),
-            "site_id": "default",
+            "_id": _uid(),
+            "legacy_id": _legacy_id(),
+            "site_id": SITE_ID,
             "enabled": True,
             **payload,
         }
@@ -950,6 +1166,7 @@ class StubState:
         return record
 
     def update_network(self, network_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
+        self._check_failure("update_network")
         for net in self.networks:
             if net.get("_id") == network_id:
                 net.update(patch)
@@ -958,6 +1175,15 @@ class StubState:
 
     def delete_network(self, network_id: str) -> bool:
         self._check_failure("delete_network")
+        # A real console refuses to delete a record it marks attr_no_delete
+        # (the WAN network). The stub used to drop it, which let a restore
+        # plan that deleted the WAN pass the suite.
+        for net in self.networks:
+            if net.get("_id") == network_id and net.get("attr_no_delete"):
+                raise DiagnosticError(
+                    f"UniFi API error 400: network {network_id} is attr_no_delete "
+                    "and cannot be deleted"
+                )
         before = len(self.networks)
         self.networks = [n for n in self.networks if n.get("_id") != network_id]
         return len(self.networks) < before
@@ -968,7 +1194,12 @@ class StubState:
 
     def create_wlan(self, payload: dict[str, Any]) -> UniFiRecord:
         self._check_failure("create_wlan")
-        record: UniFiRecord = {"_id": _oid(), "enabled": True, **payload}
+        record: UniFiRecord = {
+            "_id": _uid(),
+            "legacy_id": _legacy_id(),
+            "enabled": True,
+            **payload,
+        }
         # Don't echo the passphrase back in stub responses.
         if "x_passphrase" in record:
             record["x_passphrase"] = "[REDACTED]"  # noqa: S105 - redaction sentinel
@@ -976,6 +1207,7 @@ class StubState:
         return record
 
     def update_wlan(self, wlan_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
+        self._check_failure("update_wlan")
         for wlan in self.wlans:
             if wlan.get("_id") == wlan_id:
                 wlan.update(patch)
@@ -1003,11 +1235,12 @@ class StubState:
 
     def create_firewall_rule(self, payload: dict[str, Any]) -> UniFiRecord:
         self._check_failure("create_firewall_rule")
-        record: UniFiRecord = {"_id": _oid(), "enabled": True, **payload}
+        record: UniFiRecord = {"_id": _uid(), "enabled": True, **payload}
         self.firewall_rules.append(record)
         return record
 
     def update_firewall_rule(self, rule_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
+        self._check_failure("update_firewall_rule")
         for rule in self.firewall_rules:
             if rule.get("_id") == rule_id:
                 rule.update(patch)
@@ -1026,11 +1259,12 @@ class StubState:
 
     def create_firewall_group(self, payload: dict[str, Any]) -> UniFiRecord:
         self._check_failure("create_firewall_group")
-        record: UniFiRecord = {"_id": _oid(), "site_id": "default", **payload}
+        record: UniFiRecord = {"_id": _uid(), "site_id": SITE_ID, **payload}
         self.firewall_groups.append(record)
         return record
 
     def update_firewall_group(self, group_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
+        self._check_failure("update_firewall_group")
         for group in self.firewall_groups:
             if group.get("_id") == group_id:
                 group.update(patch)
@@ -1049,11 +1283,12 @@ class StubState:
 
     def create_route(self, payload: dict[str, Any]) -> UniFiRecord:
         self._check_failure("create_route")
-        record: UniFiRecord = {"_id": _oid(), "site_id": "default", "enabled": True, **payload}
+        record: UniFiRecord = {"_id": _uid(), "site_id": SITE_ID, "enabled": True, **payload}
         self.routes.append(record)
         return record
 
     def update_route(self, route_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
+        self._check_failure("update_route")
         for route in self.routes:
             if route.get("_id") == route_id:
                 route.update(patch)
@@ -1072,11 +1307,12 @@ class StubState:
 
     def create_traffic_rule(self, payload: dict[str, Any]) -> UniFiRecord:
         self._check_failure("create_traffic_rule")
-        record: UniFiRecord = {"_id": _oid(), "enabled": True, **payload}
+        record: UniFiRecord = {"_id": _uid(), "enabled": True, **payload}
         self.traffic_rules.append(record)
         return record
 
     def update_traffic_rule(self, rule_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
+        self._check_failure("update_traffic_rule")
         for rule in self.traffic_rules:
             if rule.get("_id") == rule_id:
                 rule.update(patch)
@@ -1088,6 +1324,7 @@ class StubState:
         return self.traffic_routes
 
     def update_traffic_route(self, route_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
+        self._check_failure("update_traffic_route")
         for route in self.traffic_routes:
             if route.get("_id") == route_id:
                 route.update(patch)
@@ -1099,6 +1336,7 @@ class StubState:
         return self.content_filters
 
     def update_content_filter(self, filter_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
+        self._check_failure("update_content_filter")
         for prof in self.content_filters:
             if prof.get("_id") == filter_id:
                 prof.update(patch)
@@ -1117,11 +1355,12 @@ class StubState:
 
     def create_dynamic_dns(self, payload: dict[str, Any]) -> UniFiRecord:
         self._check_failure("create_dynamic_dns")
-        record: UniFiRecord = {"_id": _oid(), "site_id": "default", **payload}
+        record: UniFiRecord = {"_id": _uid(), "site_id": SITE_ID, **payload}
         self.dynamic_dns.append(record)
         return record
 
     def update_dynamic_dns(self, ddns_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
+        self._check_failure("update_dynamic_dns")
         for entry in self.dynamic_dns:
             if entry.get("_id") == ddns_id:
                 entry.update(patch)
@@ -1139,11 +1378,13 @@ class StubState:
         return self.port_profiles
 
     def create_port_profile(self, payload: dict[str, Any]) -> UniFiRecord:
-        record: UniFiRecord = {"_id": _oid(), "site_id": "default", **payload}
+        self._check_failure("create_port_profile")
+        record: UniFiRecord = {"_id": _uid(), "site_id": SITE_ID, **payload}
         self.port_profiles.append(record)
         return record
 
     def update_port_profile(self, profile_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
+        self._check_failure("update_port_profile")
         for profile in self.port_profiles:
             if profile.get("_id") == profile_id:
                 profile.update(patch)
@@ -1151,6 +1392,7 @@ class StubState:
         return None
 
     def delete_port_profile(self, profile_id: str) -> bool:
+        self._check_failure("delete_port_profile")
         before = len(self.port_profiles)
         self.port_profiles = [p for p in self.port_profiles if p.get("_id") != profile_id]
         return len(self.port_profiles) < before
@@ -1166,44 +1408,33 @@ class StubState:
     def block_client(self, mac: str) -> UniFiRecord | None:
         self._check_failure("block_client")
         for c in self.clients:
-            if c.get("mac") == mac:
+            if same_mac(c.get("mac"), mac):
                 c["blocked"] = True
                 self.audit_log.append({"action": "block_client", "mac": mac, "ts": _ts()})
                 return c
         return None
 
     def unblock_client(self, mac: str) -> UniFiRecord | None:
+        self._check_failure("unblock_client")
         for c in self.clients:
-            if c.get("mac") == mac:
+            if same_mac(c.get("mac"), mac):
                 c["blocked"] = False
                 self.audit_log.append({"action": "unblock_client", "mac": mac, "ts": _ts()})
                 return c
         return None
 
     def reconnect_client(self, mac: str) -> bool:
+        self._check_failure("reconnect_client")
         for c in self.clients:
-            if c.get("mac") == mac:
+            if same_mac(c.get("mac"), mac):
                 self.audit_log.append({"action": "reconnect_client", "mac": mac, "ts": _ts()})
                 return True
         return False
 
     def top_talkers(self, limit: int) -> list[UniFiRecord]:
-        ranked = sorted(
-            self.clients,
-            key=lambda c: c.get("tx_bytes", 0) + c.get("rx_bytes", 0),
-            reverse=True,
-        )
-        return [
-            {
-                "mac": c.get("mac"),
-                "hostname": c.get("hostname"),
-                "ip": c.get("ip"),
-                "tx_bytes": c.get("tx_bytes", 0),
-                "rx_bytes": c.get("rx_bytes", 0),
-                "total_bytes": c.get("tx_bytes", 0) + c.get("rx_bytes", 0),
-            }
-            for c in ranked[:limit]
-        ]
+        # Same ranking and projection the real client applies to the
+        # controller's rows, so the stub cannot drift from the real shape.
+        return shape_top_talkers(self.clients, limit)
 
     # ----- DHCP leases (static) -------------------------------------------
     def list_dhcp_leases(self) -> list[UniFiRecord]:
@@ -1215,12 +1446,11 @@ class StubState:
         Mirrors the real controller's ``/list/user`` superset behavior: any MAC
         the controller has ever seen has a persistent user record.
         """
-        target = mac.lower()
         for u in self.dhcp_leases:
-            if str(u.get("mac", "")).lower() == target:
+            if same_mac(u.get("mac"), mac):
                 return u
         for c in self.clients:
-            if str(c.get("mac", "")).lower() == target:
+            if same_mac(c.get("mac"), mac):
                 return c
         return None
 
@@ -1232,7 +1462,7 @@ class StubState:
         # not recreate a reservation for a known client on real hardware.
         if self.find_user_by_mac(str(payload.get("mac", ""))) is not None:
             raise DiagnosticError("UniFi API error 400: api.err.MacUsed")
-        record: UniFiRecord = {"_id": _oid(), "use_fixedip": True, **payload}
+        record: UniFiRecord = {"_id": _uid(), "use_fixedip": True, **payload}
         self.dhcp_leases.append(record)
         return record
 
@@ -1251,6 +1481,50 @@ class StubState:
                     self.dhcp_leases.append(c)
                 return c
         raise KeyError(f"user_id {user_id} not found")
+
+    def list_user_records(self) -> list[UniFiRecord]:
+        """Every user record, the way ``/list/user`` returns them.
+
+        The same superset :meth:`find_user_by_mac` searches, in the same
+        order: a MAC that has a reservation record resolves to that record,
+        not to its ``/stat/sta`` row, so a batch lookup and a single lookup
+        always land on the same ``_id``.
+        """
+        records: list[UniFiRecord] = list(self.dhcp_leases)
+        for c in self.clients:
+            if not any(same_mac(r.get("mac"), c.get("mac")) for r in records):
+                records.append(c)
+        return records
+
+    #: Text fields a partial user update clears by sending ``""``.
+    _CLEARABLE_USER_FIELDS: frozenset[str] = frozenset({"name", "note"})
+
+    def update_user(self, user_id: str, patch: dict[str, Any]) -> UniFiRecord:
+        """Merge ``patch`` into one user record, as ``PUT /rest/user/{id}`` does.
+
+        A partial update: keys not in ``patch`` are left exactly as stored,
+        so a rename here can never switch on ``use_fixedip`` the way
+        :meth:`update_dhcp_lease` does. An empty ``name`` or ``note`` removes
+        the key from the record, which is what the reference client documents
+        the controller doing with an empty value ("removes the name"). The
+        stub always removes rather than stores ``""``, so a test can assert a
+        clear by the key being absent. An unknown ``user_id`` raises
+        :class:`UniFiError`, as a refused PUT does on the real path, not a
+        ``KeyError`` the tool would not catch.
+        """
+        self._check_failure("update_user")
+        target = next(
+            (r for r in self.list_user_records() if r.get("_id") == user_id),
+            None,
+        )
+        if target is None:
+            raise DiagnosticError(f"user record {user_id} not found")
+        for key, value in patch.items():
+            if key in self._CLEARABLE_USER_FIELDS and value == "":
+                target.pop(key, None)
+            else:
+                target[key] = value
+        return target
 
     def delete_dhcp_lease(self, lease_id: str) -> bool:
         """Clear the reservation the way the real controller does.
@@ -1277,11 +1551,12 @@ class StubState:
 
     def create_port_forward(self, payload: dict[str, Any]) -> UniFiRecord:
         self._check_failure("create_port_forward")
-        record: UniFiRecord = {"_id": _oid(), "enabled": True, **payload}
+        record: UniFiRecord = {"_id": _uid(), "enabled": True, **payload}
         self.port_forwards.append(record)
         return record
 
     def update_port_forward(self, forward_id: str, patch: dict[str, Any]) -> UniFiRecord | None:
+        self._check_failure("update_port_forward")
         for pf in self.port_forwards:
             if pf.get("_id") == forward_id:
                 pf.update(patch)
@@ -1302,6 +1577,13 @@ class StubState:
         filtered = [a for a in self.alarms if a.get("archived", False) == archived]
         return filtered[:limit]
 
+    def ips_rows(self, start_ms: int, end_ms: int) -> tuple[list[UniFiRecord], list[UniFiRecord]]:
+        """Raw IPS flow and alert rows inside the window, as the v2 reads return them."""
+        self._check_failure("list_threat_detections")
+        flows = [f for f in self.ips_flows if start_ms <= int(f.get("time", 0)) <= end_ms]
+        alerts = [a for a in self.threat_alerts if start_ms <= int(a.get("timestamp", 0)) <= end_ms]
+        return flows, alerts
+
     def get_site_health(self) -> list[UniFiRecord]:
         return self.health
 
@@ -1312,11 +1594,12 @@ class StubState:
         return {"subsystem": "wan", "status": "unknown"}
 
     def trigger_speedtest(self) -> UniFiRecord:
+        self._check_failure("trigger_speedtest")
         # Append a fresh result to the front of the list. Carries both
         # ``xput_upload`` (live controller field name) and ``xput_up``
         # (documented return shape) so callers don't have to branch.
         result = {
-            "_id": _oid(),
+            "_id": _uid(),
             "time": _ts() * 1000,
             "xput_up": 1820.5,
             "xput_upload": 1820.5,
@@ -1332,10 +1615,13 @@ class StubState:
                 h["xput_down"] = result["xput_download"]
                 h["latency"] = result["latency"]
                 break
-        return {"started": True, "result": result}
+        # The real controller answers the trigger with an acknowledgement, not
+        # the measurement (it is not finished yet); read it back with
+        # get_speedtest_results.
+        return {"started": True}
 
     def get_speedtest_results(self, limit: int) -> list[UniFiRecord]:
-        return self.speedtest_results[:limit]
+        return shape_speedtest_results(self.speedtest_results, limit)
 
     # ----- Stats & insights (read-only — Wave C) --------------------------
     def get_system_info(self) -> UniFiRecord:
@@ -1343,24 +1629,23 @@ class StubState:
 
     def get_gateway_record(self) -> UniFiRecord | None:
         for dev in self.devices:
-            if dev.get("type") in ("ugw", "udm"):
+            if dev.get("type") in GATEWAY_TYPES:
                 return dev
         return None
 
     def find_client_by_mac(self, mac: str) -> UniFiRecord | None:
-        target = mac.lower()
         for client in self.clients:
-            if str(client.get("mac", "")).lower() == target:
+            if same_mac(client.get("mac"), mac):
                 return client
         return None
 
     def get_client_sessions(self, mac: str, start: int, end: int, limit: int) -> list[UniFiRecord]:
-        target = mac.lower()
+        target = normalize_mac(mac)
         rows = [
             s
             for s in self.sessions
             if start <= s.get("assoc_time", 0) <= end
-            and (not target or str(s.get("mac", "")).lower() == target)
+            and (not target or normalize_mac(s.get("mac")) == target)
         ]
         rows.sort(key=lambda s: s.get("assoc_time", 0), reverse=True)
         return rows[:limit]
@@ -1377,6 +1662,10 @@ class StubState:
         # Return a defensive copy so callers can't mutate seed state directly.
         return dict(record)
 
+    def get_global_network_config(self) -> UniFiRecord:
+        """Return a copy of the v2 global network config (read-only here)."""
+        return dict(self.global_network_config)
+
     def set_setting(self, key: str, patch: dict[str, Any]) -> UniFiRecord:
         """Merge ``patch`` onto the per-key setting record.
 
@@ -1386,7 +1675,7 @@ class StubState:
         self._check_failure("set_setting")
         existing = self.settings.get(key)
         if existing is None:
-            existing = {"_id": _oid(), "key": key, "site_id": "default"}
+            existing = {"_id": _uid(), "key": key, "site_id": SITE_ID}
         existing.update(patch)
         self.settings[key] = existing
         return dict(existing)

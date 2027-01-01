@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from fastmcp import FastMCP
 
+from mcp_unifi.clients.errors import DiagnosticError
 from mcp_unifi.clients.stubs import StubState
 from mcp_unifi.config import Settings
 from mcp_unifi.server import build_server
@@ -59,6 +60,28 @@ def _state_snapshot(state: StubState) -> dict[str, Any]:
 def _assert_unchanged(before: dict[str, Any], state: StubState) -> None:
     after = _state_snapshot(state)
     assert before == after, "dry_run mutated stub state"
+
+
+def _seed_lookup_targets(state: StubState) -> None:
+    """Give the placeholder ids below a record to resolve against.
+
+    Several update, delete and device dry runs now look their target up
+    first, so they report the same "not found" the real call would instead of
+    previewing success for an id that does not exist. The placeholders
+    therefore have to exist; tools that still short-circuit ignore them.
+    """
+    state.routes.append({"_id": "rt-x", "name": "Lab", "type": "static-route"})
+    state.port_forwards.append({"_id": "pf-x", "name": "ssh", "fwd": "10.0.1.10"})
+    state.port_profiles.append({"_id": "pp-x", "name": "trunk"})
+    state.dynamic_dns.append({"_id": "dd-x", "service": "namecheap", "host_name": "h.example"})
+    state.devices.append(
+        {
+            "_id": "sw-x",
+            "mac": "aa:bb:cc:11:22:33",
+            "type": "usw",
+            "port_table": [{"port_idx": 1, "enable": True}],
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -162,7 +185,7 @@ def _assert_unchanged(before: dict[str, Any], state: StubState) -> None:
             {
                 "mac": "aa:bb:cc:11:22:33",
                 "ip": "10.0.1.50",
-                "network_id": "net-x",
+                "network_id": "88a83e2a-5611-4d56-9a4e-4dc5d6cd2f43",  # seeded Default network _id
             },
             "would_create",
         ),
@@ -188,6 +211,11 @@ def _assert_unchanged(before: dict[str, Any], state: StubState) -> None:
         ("block_client", {"mac": "aa:bb:cc:11:22:33"}, "would_apply"),
         ("unblock_client", {"mac": "aa:bb:cc:11:22:33"}, "would_apply"),
         ("reconnect_client", {"mac": "aa:bb:cc:11:22:33"}, "would_apply"),
+        (
+            "update_clients",
+            {"updates": [{"mac": "aa:bb:cc:00:00:01", "name": "Renamed"}]},
+            "would_update",
+        ),
         # devices
         ("restart_device", {"mac": "aa:bb:cc:11:22:33"}, "would_apply"),
         (
@@ -216,6 +244,7 @@ async def test_dry_run_per_resource_destructive(
     stub_state: StubState,
 ) -> None:
     """Every per-resource destructive tool returns a preview and mutates nothing."""
+    _seed_lookup_targets(stub_state)
     before = _state_snapshot(stub_state)
     payload = await _call(stub_server, tool, {**args, "dry_run": True})
 
@@ -223,6 +252,32 @@ async def test_dry_run_per_resource_destructive(
     assert payload.get("controller") == "default", f"{tool}: controller missing or wrong"
     assert expect_key in payload, f"{tool}: missing {expect_key} block"
     assert "summary" in payload and isinstance(payload["summary"], str)
+    _assert_unchanged(before, stub_state)
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("update_route", {"route_id": "nope", "updates": {"enabled": False}}),
+        ("delete_route", {"route_id": "nope"}),
+        ("update_port_forward", {"forward_id": "nope", "updates": {"enabled": False}}),
+        ("delete_port_forward", {"forward_id": "nope"}),
+        ("update_port_profile", {"profile_id": "nope", "updates": {"name": "x"}}),
+        ("delete_port_profile", {"profile_id": "nope"}),
+        ("update_dynamic_dns", {"ddns_id": "nope", "updates": {"enabled": False}}),
+        ("delete_dynamic_dns", {"ddns_id": "nope"}),
+    ],
+)
+async def test_dry_run_on_missing_target_reports_not_found(
+    tool: str, args: dict[str, Any], stub_server: FastMCP, stub_state: StubState
+) -> None:
+    """These dry runs previewed success for an id that does not exist, while
+    the real call (or the delete preview) answered "not found"."""
+    before = _state_snapshot(stub_state)
+    dry = await _call(stub_server, tool, {**args, "dry_run": True})
+    real = await _call(stub_server, tool, args)
+    assert "not found" in dry.get("error", ""), dry
+    assert dry["error"] == real["error"]
     _assert_unchanged(before, stub_state)
 
 
@@ -311,7 +366,7 @@ async def test_provision_homelab_service_dry_run_full_change_set(
             "name": "homepage",
             "mac": "aa:bb:cc:dd:ee:ff",
             "ip": "10.0.10.10",
-            "network_id": "net-x",
+            "network_id": stub_state.networks[0]["_id"],
             "ports": [80, 443],
             "wan_expose": True,
             "dry_run": True,
@@ -327,7 +382,7 @@ async def test_provision_homelab_service_dry_run_full_change_set(
 
 
 async def test_provision_homelab_service_dry_run_no_ports_lease_only(
-    stub_server: FastMCP,
+    stub_server: FastMCP, stub_state: StubState
 ) -> None:
     payload = await _call(
         stub_server,
@@ -336,7 +391,7 @@ async def test_provision_homelab_service_dry_run_no_ports_lease_only(
             "name": "headless",
             "mac": "aa:bb:cc:dd:ee:00",
             "ip": "10.0.10.20",
-            "network_id": "net-x",
+            "network_id": stub_state.networks[0]["_id"],
             "ports": [],
             "dry_run": True,
         },
@@ -375,13 +430,12 @@ async def test_create_iot_network_real_apply_rollback(
     delete the network and the WLAN it just created, returning a
     ``rolled_back`` list.
     """
-    from mcp_unifi.clients.unifi import UniFiError
 
     nets_before = len(stub_state.networks)
     wlans_before = len(stub_state.wlans)
 
     def _boom(_payload: dict[str, Any]) -> dict[str, Any]:
-        raise UniFiError("simulated firewall failure")
+        raise DiagnosticError("simulated firewall failure")
 
     stub_state.create_firewall_rule = _boom  # type: ignore[method-assign]
 
@@ -411,7 +465,6 @@ async def test_provision_homelab_service_real_apply_rollback(
     stub_settings: Settings, stub_state: StubState
 ) -> None:
     """Failure on a port-forward step rolls back the lease and firewall rule."""
-    from mcp_unifi.clients.unifi import UniFiError
 
     # Reservations, not raw user records: rollback clears a lease by turning
     # use_fixedip off and the record survives (issue #124, item 3).
@@ -420,7 +473,7 @@ async def test_provision_homelab_service_real_apply_rollback(
     pf_before = len(stub_state.port_forwards)
 
     def _boom(_payload: dict[str, Any]) -> dict[str, Any]:
-        raise UniFiError("simulated port-forward failure")
+        raise DiagnosticError("simulated port-forward failure")
 
     stub_state.create_port_forward = _boom  # type: ignore[method-assign]
 
@@ -473,6 +526,7 @@ READ_ONLY_TOOLS = (
     "get_wan_ipv6",
     "list_events",
     "list_alarms",
+    "list_threat_detections",
     "trigger_speedtest",
     "get_speedtest_results",
     "audit_open_ports",

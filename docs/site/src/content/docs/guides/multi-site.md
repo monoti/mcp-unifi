@@ -6,10 +6,9 @@ description: Configure mcp-unifi to manage multiple UniFi controllers from one s
 
 This page retains upstream reference material. For this fork, follow [Hardened fork operations](/mcp-unifi/guides/hardening/). Build the checkout locally. No fork image or Registry entry has been published. Read-only, stdio, and verified TLS are the defaults; real writes need external operator grants.
 
+mcp-unifi can manage more than one UniFi controller from a single server instance. Every tool except `confirm_destructive_action` accepts an optional `controller: str = "default"` parameter; that parameter names one of the controllers in your config and routes the call to it.
 
-mcp-unifi can manage more than one UniFi controller from a single server instance. Every tool accepts an optional `controller: str = "default"` parameter; that parameter names one of the controllers in your config and routes the call to it.
-
-This is the architectural commitment that's painful to retrofit. It's the only feature that genuinely differentiates mcp-unifi from the competing UniFi MCP servers, and it's also the one most homelab operators end up wanting once they have more than one site (home + parents', home + office, etc).
+This is the architectural commitment that's painful to retrofit. It is for anyone with more than one site: home and office, or home and a relative's house.
 
 ## Config sources, in priority order
 
@@ -32,14 +31,14 @@ Create a file (anywhere readable to the server process) and point `MCP_UNIFI_CON
   api_key: <home-api-key>
   port: 443
   site: default
-  verify_ssl: false
+  pinned_cert: /etc/mcp-unifi/pins/home.pem
 
 - name: office
   host: 10.0.0.1
   api_key: <office-api-key>
   port: 443
   site: default
-  verify_ssl: false
+  pinned_cert: /etc/mcp-unifi/pins/office.pem
 ```
 
 A dict-with-key form is also accepted:
@@ -61,10 +60,10 @@ controllers:
 | `name` | yes | — | Stable identifier used by tools. No duplicates allowed. |
 | `host` | yes | — | UniFi gateway IP or hostname (no scheme). |
 | `api_key` | yes, or `api_key_file` | — | Local API key from the gateway. Wrapped in `SecretStr` internally; never logged. |
-| `api_key_file` | no | — | Path to a file containing the API key (a secret mount). Wins over `api_key` when both are set, and turns `verify_ssl` on by default. `access_api_key_file` and `os_password_file` work the same way for those secrets. |
+| `api_key_file` | no | — | Path to a file containing the API key (a secret mount). Wins over `api_key` when both are set. `access_api_key_file` and `os_password_file` work the same way for those secrets. |
 | `port` | no | `443` | HTTPS port for the gateway. |
 | `site` | no | `default` | UniFi controller site name. Most setups have one site called `default`. |
-| `verify_ssl` | no | `false` (`true` with `api_key_file` or `pinned_cert`) | Set `true` if the gateway has a real TLS certificate. An explicit value always wins over the default. |
+| `verify_ssl` | no | `true` | Leave it on and set `pinned_cert` for a console with a self-signed certificate. `false` disables the check for this controller. |
 | `pinned_cert` | no | — | Path to this console's own certificate, recorded with `mcp-unifi-pin-cert`. Makes it the only certificate the server accepts from this controller; a mismatch fails closed. See the [configuration reference](/mcp-unifi/reference/configuration/#certificate-pinning). |
 
 ## Use it from a tool call
@@ -78,6 +77,10 @@ create_vlan(name="iot", vlan_id=50, subnet="10.50.0.0/24", controller="home", dr
 ```
 
 If `controller` is omitted, the call routes to the controller named `default`. When no controller has that name, the alias resolves to `MCP_UNIFI_DEFAULT_CONTROLLER` if it is set, or to the only controller when exactly one is configured. With several controllers and no default named, every call must pass `controller=` explicitly: the server never silently picks the first entry, because a forgotten argument on a multi-site deployment must not write to whichever site happens to be listed first.
+
+## Limit a caller to some controllers
+
+`MCP_UNIFI_CONTROLLER_SCOPES` maps a caller to the controllers it may use, for example `{"alice":["home"]}`. An excluded controller is absent from discovery and cannot be reached through the `default` alias. A [per-client policy file](/mcp-unifi/guides/auth/#per-client-policy-file) can narrow the same caller further; both limits apply.
 
 ## Docker example
 
@@ -94,7 +97,7 @@ docker run --rm -p 127.0.0.1:3714:3714 \
   -e MCP_UNIFI_CONTROLLERS_FILE=/etc/mcp-unifi/controllers.yaml \
   -e MCP_UNIFI_AUTH_TOKENS="$MCP_UNIFI_TOKEN" \
   -v ./controllers.yaml:/etc/mcp-unifi/controllers.yaml:ro \
-  mcp-unifi:0.25.0
+  mcp-unifi:0.37.0
 ```
 
 ## Stub mode with two controllers
@@ -120,11 +123,11 @@ docker run --rm -p 127.0.0.1:3714:3714 \
   -e MCP_UNIFI_CONTROLLERS_FILE=/etc/mcp-unifi/controllers.yaml \
   -e MCP_UNIFI_AUTH_TOKENS="$MCP_UNIFI_TOKEN" \
   -v ./controllers.yaml:/etc/mcp-unifi/controllers.yaml:ro \
-  mcp-unifi:0.25.0
+  mcp-unifi:0.37.0
 ```
 
 Each controller gets its own in-memory state. Creating a VLAN on `home` does not affect `office`.
 
 ## Helm
 
-In `values.yaml`, mount an `existingSecret` containing the API keys and a `ConfigMap` containing the YAML. The chart's `values.yaml.unifi.*` block is the **simple single-controller** path; for multi-site, prefer the existingSecret + ConfigMap pattern and mount the YAML into the pod. See the chart's `templates/` directory for the volume hooks.
+The chart's `unifi.*` values are the **simple single-controller** path. For multi-site, put the controllers YAML in a Secret (it holds API keys, so not a ConfigMap), mount it with the chart's `extraVolumes` and `extraVolumeMounts` values, and point `MCP_UNIFI_CONTROLLERS_FILE` at it through `extraEnv`. The [Helm install page](/mcp-unifi/install/helm/#multiple-controllers) has the worked example.

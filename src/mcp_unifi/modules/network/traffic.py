@@ -60,21 +60,19 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # ------------------------------------------------------------------
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_traffic_rules", mutates=False)
+    @audited("list_traffic_rules", mutates=False, risk="low")
     async def list_traffic_rules(controller: str = "default") -> str:
         """List v2 traffic rules (app/domain/IP-based allow & block policies).
 
         Side effects: None (read-only).
 
-        Returns one record per rule with ``_id``, ``action``
-        (``BLOCK``/``ALLOW``), ``matching_target``, ``target_devices``, and
-        ``enabled``. Empty on a gateway with no traffic rules configured.
+        Returns per rule ``_id``, ``action`` (``BLOCK``, ``ALLOW``),
+        ``matching_target``, ``target_devices`` and ``enabled``.
 
         Example: list_traffic_rules(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -84,22 +82,18 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_traffic_rule_details", mutates=False)
+    @audited("get_traffic_rule_details", mutates=False, risk="low")
     async def get_traffic_rule_details(rule_id: str, controller: str = "default") -> str:
         """Show one traffic rule's full record by ``_id``.
 
-        Side effects: None (read-only). Call this before
-        ``update_traffic_rule`` or ``toggle_traffic_rule`` to see the rule's
-        current matching target and action.
-
-        Returns the rule record, or an error envelope if no rule matches.
+        Side effects: None (read-only). Read it before ``update_traffic_rule`` or
+        ``toggle_traffic_rule``.
 
         Example: get_traffic_rule_details(rule_id="65f...")
 
         Args:
             rule_id: The ``_id`` from ``list_traffic_rules``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -112,7 +106,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         return format_json(target)
 
     @mcp.tool(annotations=CREATE)
-    @audited("create_traffic_rule", mutates=True)
+    @audited("create_traffic_rule", mutates=True, risk="high")
     async def create_traffic_rule(
         rule: dict[str, Any],
         controller: str = "default",
@@ -120,30 +114,20 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Create a v2 traffic rule from a full rule object.
 
-        Side effects:
-        - Adds a new app/domain/IP allow-or-block policy that takes effect
-          immediately on matching traffic.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
-
-        The v2 traffic-rule schema is rich and version-dependent, so this tool
-        takes the full rule object as a dict rather than fixed parameters.
-        Build it from a ``get_traffic_rule_details`` example on a similar rule,
-        or from the UniFi UI's network inspector.
+        Mutates controller state (``dry_run=True`` previews): the rule applies to
+        matching traffic at once. The schema varies by controller version; copy
+        the shape of a similar rule from ``get_traffic_rule_details``.
 
         Example: create_traffic_rule(rule={"action": "BLOCK", "matching_target": "INTERNET", "target_devices": [], "enabled": True})
 
         Args:
-            rule: The full traffic-rule object. Common keys: ``action``
-                (``"BLOCK"``/``"ALLOW"``), ``matching_target``
-                (``"INTERNET"``/``"DOMAIN"``/``"IP"``/``"REGION"`` etc.),
-                ``target_devices`` (list), ``enabled`` (bool), and the
-                target-specific fields (``domains``, ``ip_addresses``,
-                ``app_ids``, ``regions``) for the chosen ``matching_target``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            rule: The full rule: ``action`` (``"BLOCK"``, ``"ALLOW"``),
+                ``matching_target`` (``"INTERNET"``, ``"DOMAIN"``, ``"IP"``,
+                ``"REGION"`` ...), ``target_devices``, ``enabled``, and the
+                target's fields (``domains``, ``ip_addresses``, ``app_ids``,
+                ``regions``).
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         if not rule:
             return err("create_traffic_rule requires a non-empty rule object")
@@ -167,7 +151,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("update_traffic_rule", mutates=True)
+    @audited("update_traffic_rule", mutates=True, risk="high")
     async def update_traffic_rule(
         rule_id: str,
         updates: dict[str, Any],
@@ -176,25 +160,17 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Patch fields on an existing traffic rule (read-modify-write).
 
-        Side effects:
-        - Modifies the named rule in place. The v2 PUT replaces the whole
-          object, so this reads the current rule first and merges ``updates``
-          onto it before writing — only the keys you supply change.
-        - Takes effect immediately on matching traffic.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): only the keys in
+        ``updates`` change; the rest is read and kept. Effective at once.
 
         Example: update_traffic_rule(rule_id="65f...", updates={"action": "ALLOW"})
 
         Args:
             rule_id: The ``_id`` from ``list_traffic_rules``.
-            updates: Partial traffic-rule record to merge. Common keys:
-                ``action``, ``matching_target``, ``target_devices``,
-                ``enabled``, plus target-specific fields.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            updates: Partial rule to merge: ``action``, ``matching_target``,
+                ``target_devices``, ``enabled``, target fields.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -224,7 +200,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("toggle_traffic_rule", mutates=True)
+    @audited("toggle_traffic_rule", mutates=True, risk="high")
     async def toggle_traffic_rule(
         rule_id: str,
         enabled: bool,
@@ -233,24 +209,17 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Enable or disable a traffic rule without editing its other fields.
 
-        Side effects:
-        - Flips the rule's ``enabled`` flag. Reads the current rule first and
-          PUTs the full object back with only ``enabled`` changed
-          (read-modify-write), so the rest of the rule is preserved.
-        - Takes effect immediately: a disabled BLOCK rule stops blocking; a
-          disabled ALLOW rule stops allowing.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): only ``enabled``
+        changes, at once: a disabled BLOCK rule stops blocking, and a disabled
+        ALLOW rule stops allowing.
 
         Example: toggle_traffic_rule(rule_id="65f...", enabled=False)
 
         Args:
             rule_id: The ``_id`` from ``list_traffic_rules``.
-            enabled: ``True`` to enable the rule, ``False`` to disable it.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            enabled: ``True`` enables the rule, ``False`` disables it.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -290,22 +259,20 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # ------------------------------------------------------------------
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_traffic_routes", mutates=False)
+    @audited("list_traffic_routes", mutates=False, risk="low")
     async def list_traffic_routes(controller: str = "default") -> str:
         """List v2 traffic routes (policy-based routing, e.g. VPN-client routes).
 
         Side effects: None (read-only).
 
-        Returns one record per route with ``_id``, ``matching_target``,
-        ``next_hop`` / ``network_id`` (the interface or VPN the matched
-        traffic is sent out), ``kill_switch_enabled``, and ``enabled``. Empty
-        on a gateway with no policy routes configured.
+        Returns per route ``_id``, ``matching_target``, ``next_hop`` /
+        ``network_id`` (where matched traffic goes), ``kill_switch_enabled`` and
+        ``enabled``.
 
         Example: list_traffic_routes(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -315,22 +282,18 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_traffic_route_details", mutates=False)
+    @audited("get_traffic_route_details", mutates=False, risk="low")
     async def get_traffic_route_details(route_id: str, controller: str = "default") -> str:
         """Show one traffic route's full record by ``_id``.
 
-        Side effects: None (read-only). Call this before
-        ``update_traffic_route`` or ``toggle_traffic_route`` to see the route's
-        current matching target, next hop, and kill-switch state.
-
-        Returns the route record, or an error envelope if no route matches.
+        Side effects: None (read-only). Read it before ``update_traffic_route``
+        or ``toggle_traffic_route``.
 
         Example: get_traffic_route_details(route_id="65f...")
 
         Args:
             route_id: The ``_id`` from ``list_traffic_routes``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -343,7 +306,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         return format_json(target)
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("update_traffic_route", mutates=True)
+    @audited("update_traffic_route", mutates=True, risk="high")
     async def update_traffic_route(
         route_id: str,
         updates: dict[str, Any] | None = None,
@@ -353,32 +316,20 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Patch fields on an existing traffic route (read-modify-write).
 
-        Side effects:
-        - Modifies the named policy route in place. The v2 PUT replaces the
-          whole object, so this reads the current route first and merges your
-          changes onto it before writing — only the keys you supply change.
-        - Changes where matched traffic is routed (and, via
-          ``kill_switch_enabled``, whether it is dropped when the route's
-          interface is down). Takes effect immediately.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): only the keys you
+        pass change, at once. It can change where matched traffic goes, and with
+        ``kill_switch_enabled`` whether it is dropped when that interface is down.
 
         Example: update_traffic_route(route_id="65f...", kill_switch_enabled=True)
 
         Args:
             route_id: The ``_id`` from ``list_traffic_routes``.
-            updates: Partial traffic-route record to merge. Common keys:
-                ``matching_target``, ``domains``, ``ip_addresses``,
-                ``next_hop``, ``network_id``, ``enabled``. ``None`` (default)
-                applies no field changes beyond ``kill_switch_enabled``.
-            kill_switch_enabled: When set, toggles the route's kill switch
-                (drop matched traffic if the route's interface is down).
-                ``None`` (default) leaves it unchanged. Merged into ``updates``
-                if both are given.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            updates: Partial route to merge: ``matching_target``, ``domains``,
+                ``ip_addresses``, ``next_hop``, ``network_id``, ``enabled``.
+            kill_switch_enabled: Set the kill switch; wins over the same key
+                in ``updates``. ``None`` (default) leaves it.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         patch: dict[str, Any] = dict(updates) if updates else {}
         if kill_switch_enabled is not None:
@@ -413,7 +364,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("toggle_traffic_route", mutates=True)
+    @audited("toggle_traffic_route", mutates=True, risk="high")
     async def toggle_traffic_route(
         route_id: str,
         enabled: bool,
@@ -422,24 +373,16 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Enable or disable a traffic route without editing its other fields.
 
-        Side effects:
-        - Flips the route's ``enabled`` flag. Reads the current route first
-          and PUTs the full object back with only ``enabled`` changed
-          (read-modify-write), so the rest of the route is preserved.
-        - Takes effect immediately: a disabled route stops steering its
-          matched traffic, which then follows the default route.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): only ``enabled``
+        changes, at once; a disabled route's traffic follows the default route.
 
         Example: toggle_traffic_route(route_id="65f...", enabled=False)
 
         Args:
             route_id: The ``_id`` from ``list_traffic_routes``.
-            enabled: ``True`` to enable the route, ``False`` to disable it.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            enabled: ``True`` enables the route, ``False`` disables it.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         try:
             backend = resolve_backend(registry, controller)

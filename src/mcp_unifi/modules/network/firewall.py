@@ -13,10 +13,12 @@ from mcp_unifi.dispatcher import resolve_backend
 from mcp_unifi.modules._audit import audited
 from mcp_unifi.modules._params import (
     BoundedName,
+    FirewallGroupType,
 )
 from mcp_unifi.modules.network._common import format_json, make_err
 from mcp_unifi.modules.network._pending import format_preview_envelope, get_pending_actions
 from mcp_unifi.modules.network._verify import verified_update
+from mcp_unifi.modules.network._zone_policy import site_is_zone_based
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -32,32 +34,58 @@ _FIREWALL_GROUP_TYPES: frozenset[str] = frozenset(
 )
 
 
+def _zbf_refusal(tool: str, policy_tool: str) -> str:
+    return (
+        f"{tool} refused: this site uses the Zone-Based Firewall (forced on every site "
+        "since UniFi Network 11.0.97), which has no legacy firewall rules, so a legacy "
+        f"rule write cannot take effect. Use {policy_tool} instead. Nothing was changed."
+    )
+
+
 def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> None:
     err = make_err(settings)
 
+    async def _refuse_if_zone_based(
+        tool: str, policy_tool: str, controller: str, *, dry_run: bool = False
+    ) -> str | None:
+        """Error envelope when the site is zone-based, else ``None``.
+
+        Only a state of ``configured`` refuses; ``legacy``, ``unsupported`` and
+        ``disabled`` (``UNIFI_WRITE_API=private``) go on exactly as before. When
+        the state cannot be read, a real write refuses with the read error
+        (the same stance as the provisioning composites: a write that cannot
+        prove the site is legacy does not run), while a dry run, which writes
+        nothing, previews as it always did.
+        """
+        try:
+            zone_based = await site_is_zone_based(resolve_backend(registry, controller))
+        except UniFiError as exc:
+            if dry_run:
+                logger.warning("dry run could not read the firewall model", exc_info=True)
+                return None
+            logger.exception("%s: firewall model detection failed", tool)
+            return err(safe_error(exc))
+        return err(_zbf_refusal(tool, policy_tool)) if zone_based else None
+
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_firewall_rules", mutates=False)
+    @audited("list_firewall_rules", mutates=False, risk="low")
     async def list_firewall_rules(controller: str = "default") -> str:
         """List every legacy-ruleset firewall rule on the controller.
 
         Side effects: None (read-only).
 
-        Reads the legacy ``/rest/firewallrule`` collection (rulesets such as
-        ``WAN_IN`` and ``LAN_IN``). A site that has migrated to the
-        Zone-Based Firewall (Network 9.x and newer) keeps its policy elsewhere
-        and this returns ``[]`` even though the firewall is configured: use
-        ``list_firewall_policies`` for those sites, or ``audit_open_ports``,
-        which reads both.
+        Legacy rulesets (``WAN_IN``, ``LAN_IN`` ...) only. On a Zone-Based
+        Firewall site (Network 11.0.97 and later) this returns ``[]`` although the
+        firewall is configured: use ``list_firewall_policies``, or
+        ``audit_open_ports`` for both.
 
-        Returns one record per rule with ``_id``, ``name``, ``ruleset``,
-        ``rule_index``, ``action``, ``enabled``, ``protocol``, and
-        ``src_*``/``dst_*`` fields.
+        Returns per rule ``_id``, ``name``, ``ruleset``, ``rule_index``,
+        ``action``, ``enabled``, ``protocol`` and ``src_*``/``dst_*`` fields.
 
         Example: list_firewall_rules(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -67,31 +95,26 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_firewall_policies", mutates=False)
+    @audited("list_firewall_policies", mutates=False, risk="low")
     async def list_firewall_policies(controller: str = "default") -> str:
         """List every Zone-Based Firewall policy on the controller (v2 API).
 
         Side effects: None (read-only).
 
-        Sites on UniFi Network 9.x and newer that use the Zone-Based Firewall
-        keep their policy here, not in the legacy rulesets that
-        ``list_firewall_rules`` reads. A site still on legacy rulesets returns
-        ``[]`` from this tool and its rules from ``list_firewall_rules``;
-        ``audit_open_ports`` reads both so you do not have to guess which
-        model a site uses.
+        Network 11.0.97 and later keep the firewall here; an older console still on
+        legacy rulesets returns ``[]`` (see ``list_firewall_rules``).
 
-        Returns one record per policy with ``_id``, ``name``, ``action``
-        (``ALLOW``/``BLOCK``/``REJECT``), ``enabled``, ``predefined``
-        (controller-managed, not user-created), ``index``, ``protocol``,
-        ``ip_version``, and ``source`` / ``destination`` objects whose
-        ``zone_id`` refers to a record from ``list_firewall_zones``. Read
-        only: this server does not create or edit zone policies yet.
+        Returns per policy ``_id``, ``name``, ``action`` (``ALLOW``, ``BLOCK``,
+        ``REJECT``), ``enabled``, ``predefined`` (controller-managed), ``index``,
+        ``protocol``, ``ip_version``, and ``source``/``destination`` whose
+        ``zone_id`` is a ``list_firewall_zones`` record. Write policies with
+        ``create_firewall_policy``, ``update_firewall_policy`` and
+        ``delete_firewall_policy``.
 
         Example: list_firewall_policies(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -101,26 +124,20 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_firewall_zones", mutates=False)
+    @audited("list_firewall_zones", mutates=False, risk="low")
     async def list_firewall_zones(controller: str = "default") -> str:
         """List the Zone-Based Firewall zones on the controller (v2 API).
 
         Side effects: None (read-only).
 
-        Zones are what ``list_firewall_policies`` records point at through
-        ``source.zone_id`` and ``destination.zone_id``, so this is the lookup
-        that turns a policy into "WAN to LAN". A site still on legacy
-        rulesets returns ``[]``.
-
-        Returns one record per zone with ``_id``, ``name``, ``zone_key``
-        (``"wan"``, ``"lan"``, ...), ``default_zone``, ``attr_no_edit`` and
-        the ``network_ids`` the zone spans.
+        Resolves a policy's ``zone_id`` to a zone. Returns per zone ``_id``,
+        ``name``, ``zone_key`` (``"wan"``, ``"lan"`` ...), ``default_zone``,
+        ``attr_no_edit`` and ``network_ids``. ``[]`` on legacy rulesets.
 
         Example: list_firewall_zones(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -130,7 +147,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=CREATE)
-    @audited("create_firewall_rule", mutates=True)
+    @audited("create_firewall_rule", mutates=True, risk="high")
     async def create_firewall_rule(
         name: BoundedName,
         ruleset: str,
@@ -152,69 +169,54 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
-        """Create a firewall rule on the controller.
+        """Create a legacy-ruleset firewall rule on the controller.
 
-        Side effects:
-        - Adds a new rule into the named ``ruleset`` at the given
-          ``rule_index``. Rules with lower indexes evaluate first.
-        - Takes effect immediately on the next packet hitting the affected
-          datapath.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        On Zone-Based Firewall sites (every site on UniFi Network 11) this tool
+        refuses; use create_firewall_policy.
+
+        Mutates controller state (``dry_run=True`` previews): adds a rule to
+        ``ruleset`` at ``rule_index`` (lower runs first), effective on the next
+        packet.
 
         Example: create_firewall_rule(name="Allow IoT to Plex", ruleset="LAN_IN", action="accept", protocol="tcp", src_networkconf_id="65f...", dst_networkconf_id="65a...", dst_port="32400")
 
         Args:
-            name: Display name for the rule (e.g. ``"Block iot to LAN"``).
-            ruleset: Where the rule is enforced. Common values: ``"LAN_IN"``,
-                ``"LAN_OUT"``, ``"LAN_LOCAL"``, ``"WAN_IN"``, ``"WAN_OUT"``,
-                ``"WAN_LOCAL"``, ``"GUEST_IN"``, ``"GUEST_OUT"``,
+            name: Display name for the rule.
+            ruleset: ``"LAN_IN"``, ``"LAN_OUT"``, ``"LAN_LOCAL"``, ``"WAN_IN"``,
+                ``"WAN_OUT"``, ``"WAN_LOCAL"``, ``"GUEST_IN"``, ``"GUEST_OUT"`` or
                 ``"GUEST_LOCAL"``.
             action: ``"accept"``, ``"drop"``, or ``"reject"``.
-            rule_index: Evaluation order. Lower = evaluated first. On UniFi
-                Network 9.x (Zone-Based Firewall), user-defined LAN_IN rules
-                live at ``20000`` and above; lower bands are reserved by the
-                controller and will fail with
-                ``api.err.FirewallRuleIndexOutOfRange``. ``20000`` is the safe
-                default. (Older controllers used 2000-3999.)
-            protocol: ``"all"``, ``"tcp"``, ``"udp"``, ``"icmp"``, etc.
-                Port matches require ``"tcp"`` or ``"udp"``.
-            src_address: Source CIDR (e.g. ``"10.50.0.0/24"``). Empty = any.
+            rule_index: Evaluation order, lower first. User rules start at
+                ``20000`` on current controllers (older ones used 2000-3999); a
+                lower value fails with ``api.err.FirewallRuleIndexOutOfRange``.
+            protocol: ``"all"``, ``"tcp"``, ``"udp"``, ``"icmp"``, etc. Port
+                matches need ``"tcp"`` or ``"udp"``.
+            src_address: Source CIDR. Empty = any.
             dst_address: Destination CIDR. Empty = any.
-            src_networkconf_id: Source network ``_id``. Use this OR
+            src_networkconf_id: Source network ``_id``, instead of
                 ``src_address``.
-            dst_networkconf_id: Destination network ``_id``. Use this OR
+            dst_networkconf_id: Destination network ``_id``, instead of
                 ``dst_address``.
-            src_networkconf_type: Discriminator that pairs with
-                ``src_networkconf_id``. UniFi Network 9.x ZBF requires this
-                whenever a rule references a network conf by ``_id`` and
-                returns ``api.err.FirewallRuleNetworkConfTypeRequired``
-                otherwise. Defaults to ``"NETv4"`` (IPv4 network). Only
-                emitted to the controller when ``src_networkconf_id`` is set.
-            dst_networkconf_type: Discriminator that pairs with
-                ``dst_networkconf_id``. Same semantics as
-                ``src_networkconf_type``. Defaults to ``"NETv4"``.
-            src_port: Source port match. Single port (``"443"``), CSV
-                (``"80,443"``), or range (``"3000-3100"``). Empty = any.
-                Requires ``protocol`` set to ``"tcp"`` or ``"udp"``.
-            dst_port: Destination port match. Same syntax as ``src_port``.
-                The headline use case: ``dst_port="32400"`` with
-                ``protocol="tcp"`` to allow IoT→Plex without opening the
-                rest of MGMT.
-            src_firewallgroup_ids: Firewall group ``_id`` values (from
-                ``list_firewall_groups``) to match as the source, so a
-                group-based rule is one call instead of create followed by
-                ``update_firewall_rule``. Empty = none.
-            dst_firewallgroup_ids: Firewall group ``_id`` values to match as
-                the destination. Empty = none.
-            logging: ``True`` logs every match to the controller's firewall
-                log. Only sent to the controller when true.
-            enabled: ``False`` creates the rule disabled for staging.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            src_networkconf_type: Type sent with ``src_networkconf_id``.
+                Defaults to ``"NETv4"``.
+            dst_networkconf_type: Type sent with ``dst_networkconf_id``.
+                Defaults to ``"NETv4"``.
+            src_port: ``"443"``, ``"80,443"`` or ``"3000-3100"``. Empty = any.
+            dst_port: Destination port match, as ``src_port``.
+            src_firewallgroup_ids: Firewall group ``_id`` values to match as the
+                source.
+            dst_firewallgroup_ids: Firewall group ``_id`` values to match as the
+                destination.
+            logging: ``True`` logs every match.
+            enabled: ``False`` creates the rule disabled.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
+        refusal = await _refuse_if_zone_based(
+            "create_firewall_rule", "create_firewall_policy", controller, dry_run=dry_run
+        )
+        if refusal is not None:
+            return refusal
         payload: dict[str, Any] = {
             "name": name,
             "ruleset": ruleset,
@@ -265,7 +267,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("update_firewall_rule", mutates=True)
+    @audited("update_firewall_rule", mutates=True, risk="high")
     async def update_firewall_rule(
         rule_id: str,
         updates: dict[str, Any],
@@ -274,35 +276,33 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Patch fields on an existing firewall rule.
 
-        Side effects:
-        - Modifies the named rule in place. Only fields supplied in
-          ``updates`` change; everything else is preserved.
-        - Takes effect immediately on the next packet hitting the affected
-          datapath.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        On Zone-Based Firewall sites (every site on UniFi Network 11) this tool
+        refuses; use update_firewall_policy.
 
-        Verified write: after applying, the rule is re-read from the
-        controller and the response carries the rule's fields plus a
-        ``verification`` block (``verified``, ``mutation_applied``,
-        ``persisted_fields``, ``unchanged_fields``, ``dropped_fields``,
-        ``coerced_fields``, ``unverifiable_fields``), the same block the other
-        ``update_*`` tools return. The rule's own fields stay at the top level
-        so existing callers keep working.
+        Mutates controller state (``dry_run=True`` previews): only the keys in
+        ``updates`` change, effective on the next packet.
+
+        Verified write: the rule is re-read and returned with a ``verification``
+        block (``verified``, ``mutation_applied``, ``persisted_fields``,
+        ``unchanged_fields``, ``dropped_fields``, ``coerced_fields``,
+        ``unverifiable_fields``).
 
         Example: update_firewall_rule(rule_id="65f...", updates={"enabled": False})
 
         Args:
             rule_id: The ``_id`` from ``list_firewall_rules``.
-            updates: Partial firewall-rule record. Common keys: ``enabled``,
-                ``action``, ``protocol``, ``rule_index``, ``src_address``,
-                ``dst_address``, ``src_networkconf_id``,
-                ``dst_networkconf_id``, ``src_port``, ``dst_port``, ``name``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            updates: Partial rule record: ``enabled``, ``action``, ``protocol``,
+                ``rule_index``, ``src_address``, ``dst_address``,
+                ``src_networkconf_id``, ``dst_networkconf_id``, ``src_port``,
+                ``dst_port``, ``name``.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
+        refusal = await _refuse_if_zone_based(
+            "update_firewall_rule", "update_firewall_policy", controller, dry_run=dry_run
+        )
+        if refusal is not None:
+            return refusal
         if dry_run:
             return format_json(
                 {
@@ -329,35 +329,37 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=DESTRUCTIVE)
-    @audited("delete_firewall_rule", mutates=True)
+    @audited("delete_firewall_rule", mutates=True, risk="critical")
     async def delete_firewall_rule(
         rule_id: str,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
-        """Preview deletion of a firewall rule.
+        """Delete a firewall rule, after the person approves or a token is confirmed.
 
-        v0.7.0: this tool no longer deletes on its own. It returns a preview
-        envelope with a ``token``; call ``confirm_destructive_action(token)``
-        to commit the delete. Tokens expire after 5 minutes.
+        On Zone-Based Firewall sites (every site on UniFi Network 11) this tool
+        refuses; use delete_firewall_policy.
 
-        Side effects:
-        - None until ``confirm_destructive_action`` runs against the token.
-        - On confirm: removes the rule. Traffic that previously matched it
-          falls through to the next rule (or the implicit default).
-        - ``dry_run=True`` returns the legacy ``would_delete`` envelope with
-          no token — purely informational, no commit step possible.
+        Approval: by default (``MCP_UNIFI_APPROVAL=token``) it deletes nothing
+        and returns a preview ``token`` for ``confirm_destructive_action``
+        (expires in 5 minutes). With ``MCP_UNIFI_APPROVAL=elicit`` the server
+        asks the person and deletes in this call only once they approve.
+        ``dry_run=True`` returns ``would_delete`` with no token.
+
+        When run: traffic the rule matched falls through to the next rule.
 
         Example: delete_firewall_rule(rule_id="65f...")
 
         Args:
             rule_id: The ``_id`` from ``list_firewall_rules``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: ``True`` skips token generation and returns the legacy
-                ``{"dry_run": true, ...}`` envelope. ``False`` (default)
-                generates a preview token that must be confirmed.
+            controller: Name of the UniFi controller to target.
+            dry_run: True returns ``would_delete`` only, with no token.
         """
+        refusal = await _refuse_if_zone_based(
+            "delete_firewall_rule", "delete_firewall_policy", controller, dry_run=dry_run
+        )
+        if refusal is not None:
+            return refusal
         if dry_run:
             return format_json(
                 {
@@ -389,6 +391,13 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         }
 
         async def _execute() -> str:
+            # The token may be minutes old and a site can migrate to zones in
+            # that time, so the guard runs again at commit.
+            refusal = await _refuse_if_zone_based(
+                "delete_firewall_rule", "delete_firewall_policy", controller
+            )
+            if refusal is not None:
+                return refusal
             try:
                 ok = await backend.delete_firewall_rule(rule_id)
                 return format_json({"deleted": ok, "rule_id": rule_id})
@@ -409,24 +418,19 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # ------------------------------------------------------------------
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_firewall_groups", mutates=False)
+    @audited("list_firewall_groups", mutates=False, risk="low")
     async def list_firewall_groups(controller: str = "default") -> str:
         """List reusable firewall groups (address, IPv6-address, and port groups).
 
         Side effects: None (read-only).
 
-        Firewall groups are named, reusable sets of addresses or ports that
-        firewall rules and other policies reference by ``_id`` instead of
-        repeating literals. Returns one record per group with ``_id``,
-        ``name``, ``group_type`` (``address-group``/``ipv6-address-group``/
-        ``port-group``), and ``group_members`` (the list of CIDRs, IPs, or
-        ports).
+        Returns per group ``_id``, ``name``, ``group_type`` (``address-group``,
+        ``ipv6-address-group``, ``port-group``) and ``group_members``.
 
         Example: list_firewall_groups(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -436,23 +440,17 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_firewall_group_details", mutates=False)
+    @audited("get_firewall_group_details", mutates=False, risk="low")
     async def get_firewall_group_details(group_id: str, controller: str = "default") -> str:
         """Show one firewall group's full record by ``_id``.
 
-        Side effects: None (read-only). Call this before
-        ``update_firewall_group`` to see the current members you are about to
-        read-modify-write.
-
-        Returns the group record with ``_id``, ``name``, ``group_type``, and
-        ``group_members``, or an error envelope if no group matches.
+        Side effects: None (read-only). Read it before ``update_firewall_group``.
 
         Example: get_firewall_group_details(group_id="65f...")
 
         Args:
             group_id: The ``_id`` from ``list_firewall_groups``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -466,37 +464,29 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         return format_json(target)
 
     @mcp.tool(annotations=CREATE)
-    @audited("create_firewall_group", mutates=True)
+    @audited("create_firewall_group", mutates=True, risk="medium")
     async def create_firewall_group(
         name: BoundedName,
-        group_type: str,
+        group_type: FirewallGroupType,
         members: list[str],
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
         """Create a reusable firewall group of addresses, IPv6 addresses, or ports.
 
-        Side effects:
-        - Adds a new reusable object. It does nothing on its own until a
-          firewall rule or policy references it by ``_id``.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): adds the group,
+        which does nothing until a rule or policy references it.
 
         Example: create_firewall_group(name="IoT Subnets", group_type="address-group", members=["10.50.0.0/24", "10.60.0.0/24"])
 
         Args:
-            name: Display name for the group (e.g. ``"IoT Subnets"``).
-            group_type: One of ``"address-group"`` (IPv4 CIDRs/IPs),
-                ``"ipv6-address-group"`` (IPv6 CIDRs/IPs), or ``"port-group"``
-                (TCP/UDP port numbers and ranges).
-            members: The group's members as strings. For address groups:
-                CIDRs or IPs (``"10.50.0.0/24"``). For IPv6 address groups:
-                IPv6 CIDRs/IPs. For port groups: ports or ranges
+            name: Display name for the group.
+            group_type: ``"address-group"`` (IPv4), ``"ipv6-address-group"`` or
+                ``"port-group"``.
+            members: CIDRs or IPs, or for a port group ports and ranges
                 (``"443"``, ``"8000-8100"``).
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         gt = group_type.strip().lower()
         if gt not in _FIREWALL_GROUP_TYPES:
@@ -526,7 +516,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("update_firewall_group", mutates=True)
+    @audited("update_firewall_group", mutates=True, risk="high")
     async def update_firewall_group(
         group_id: str,
         name: BoundedName = "",
@@ -536,28 +526,18 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Rename a firewall group or replace its members (read-modify-write).
 
-        Side effects:
-        - Replaces the group's name and/or members in place. The members list
-          is **replaced wholesale**, not merged, so pass the full desired set.
-          The group's ``group_type`` is preserved (it is read first and
-          written back unchanged); group type cannot be changed after
-          creation, only members.
-        - Every rule referencing this group immediately sees the new members.
-        - Mutates controller state. Use dry_run=True to preview the before/
-          after diff without applying.
-
-        Read first: call ``get_firewall_group_details`` to see the current
-        members.
+        Mutates controller state (``dry_run=True`` previews the before/after):
+        - ``members`` REPLACES the list: pass the full set. Read it first with
+          ``get_firewall_group_details``. ``group_type`` cannot change.
+        - Every rule using the group sees the new members at once.
 
         Example: update_firewall_group(group_id="65f...", members=["10.50.0.0/24", "10.70.0.0/24"])
 
         Args:
             group_id: The ``_id`` from ``list_firewall_groups``.
-            name: New display name. Empty (default) keeps the current name.
-            members: New full member list (replaces the old one). ``None``
-                (default) keeps the current members.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            name: New display name. Empty (default) keeps it.
+            members: New full member list. ``None`` (default) keeps it.
+            controller: Name of the UniFi controller to target.
             dry_run: Preview the before/after diff without applying it.
         """
         if not name and members is None:
@@ -615,35 +595,29 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=DESTRUCTIVE)
-    @audited("delete_firewall_group", mutates=True)
+    @audited("delete_firewall_group", mutates=True, risk="high")
     async def delete_firewall_group(
         group_id: str,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
-        """Preview deletion of a firewall group.
+        """Delete a firewall group, after the person approves or a token is confirmed.
 
-        This tool no longer deletes on its own. It returns a preview envelope
-        with a ``token``; call ``confirm_destructive_action(token)`` to commit
-        the delete. Tokens expire after 5 minutes.
+        Approval: by default (``MCP_UNIFI_APPROVAL=token``) it deletes nothing
+        and returns a preview ``token`` for ``confirm_destructive_action``
+        (expires in 5 minutes). With ``MCP_UNIFI_APPROVAL=elicit`` the server
+        asks the person and deletes in this call only once they approve.
+        ``dry_run=True`` returns ``would_delete`` with no token.
 
-        Side effects:
-        - None until ``confirm_destructive_action`` runs against the token.
-        - On confirm: removes the group. **The controller rejects deletion of
-          a group still referenced by any firewall rule** — detach it from
-          every rule first.
-        - ``dry_run=True`` returns the legacy ``would_delete`` envelope with
-          no token — purely informational, no commit step possible.
+        When run: the controller refuses while any rule still references the
+        group; detach it first.
 
         Example: delete_firewall_group(group_id="65f...")
 
         Args:
             group_id: The ``_id`` from ``list_firewall_groups``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: ``True`` skips token generation and returns the legacy
-                ``{"dry_run": true, ...}`` envelope. ``False`` (default)
-                generates a preview token that must be confirmed.
+            controller: Name of the UniFi controller to target.
+            dry_run: True returns ``would_delete`` only, with no token.
         """
         if dry_run:
             return format_json(

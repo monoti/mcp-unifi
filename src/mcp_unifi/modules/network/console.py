@@ -40,6 +40,7 @@ from mcp_unifi.clients.unifi_os import (
     UniFiOSClient,
     UniFiOSError,
 )
+from mcp_unifi.dispatcher import UnknownControllerError
 from mcp_unifi.modules._audit import audited
 from mcp_unifi.modules.network._common import format_json, make_err
 
@@ -83,6 +84,7 @@ def _classify(
     console: ProbeResult,
     network: ProbeResult,
     serving: ProbeResult | None = None,
+    key_problem: str | None = None,
 ) -> dict[str, Any]:
     """Turn the probe results into a single plain-language verdict.
 
@@ -95,6 +97,8 @@ def _classify(
     (Network app layer). ``serving`` is an optional **authenticated** call to a
     real Network API route (``stat/sysinfo``), used to corroborate the status
     envelope with hard evidence that the app is actually answering queries.
+    ``key_problem`` says why the API key was set aside at startup. The Network
+    probes then carried no key, so their answers say nothing.
 
     CRITICAL — do not "simplify" this by dropping the API key from the network
     probe. Unauthenticated ``/proxy/network/*`` always answers 401 from the
@@ -118,6 +122,18 @@ def _classify(
                 "Check that the gateway is powered on and that the configured "
                 "host/port is reachable (ping, then curl the console URL)."
             ),
+        }
+
+    if key_problem:
+        return {
+            "state": "credentials_invalid",
+            "unifi_os": "up",
+            "network_app": "unknown",
+            "summary": (
+                f"UniFi OS is up. No API key was sent, so the Network application's "
+                f"health cannot be read: {key_problem}"
+            ),
+            "next_step": "Correct the API key and restart this server.",
         }
 
     # --- Layer 2: what did the authenticated Network probe say? --------
@@ -272,6 +288,35 @@ def _classify(
                 "next_step": None,
             }
 
+        # A corroboration probe that never got an answer (timeout, transport
+        # error) or got a 4xx (auth, throttling, a route this firmware lacks)
+        # says nothing about the app: it is "unknown", not "down". Only a probe
+        # that answered with a 5xx is evidence of a dead app, and a status
+        # envelope that itself declares the app not running stands on its own.
+        serving_5xx = serving is not None and serving.status is not None and serving.status >= 500
+        if not declares_state and serving is not None and not serving_5xx:
+            why = (
+                f"it returned HTTP {serving.status}"
+                if serving.status is not None
+                else f"it failed: {serving.error or 'no answer'}"
+            )
+            return {
+                "state": "unknown",
+                "unifi_os": "up",
+                "network_app": "unknown",
+                "summary": (
+                    f"UniFi OS answered and the Network status endpoint reported "
+                    f"no readiness fields, but the live Network API call used to "
+                    f"confirm the app is serving was inconclusive ({why}). That "
+                    f"is not evidence the application is down, so no outage is "
+                    f"reported."
+                ),
+                "next_step": (
+                    "Re-run in a few seconds; if it persists, check the console "
+                    "UI and the 'checks' field for the failed probe."
+                ),
+            }
+
         starting = migrating or "start" in context.lower()
         detail = f" The console reports: {context!r}." if context else ""
         observed = (
@@ -341,13 +386,19 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     err = make_err(settings)
 
     def _controller_config(name: str) -> ControllerConfig:
-        registry.get(name)
-        name = registry.resolve_name(name)
+        # Resolve the ``"default"`` alias the way every other tool does (see
+        # ControllerRegistry.resolve_name); a literal match alone made these
+        # tools fail on a deployment whose only controller is not named
+        # ``default``. An unknown name raises UnknownControllerError, a KeyError
+        # whose str() is the message itself (no repr quotes).
+        # allowed_name also refuses a controller outside the caller's scope. Not
+        # registry.get: these tools still work without a usable API key.
+        resolved = registry.allowed_name(name)
         for ctrl in settings.controllers:
-            if ctrl.name == name:
+            if ctrl.name == resolved:
                 return ctrl
         available = ", ".join(registry.names()) or "(none)"
-        raise KeyError(f"Unknown controller '{name}'. Available: {available}.")
+        raise UnknownControllerError(f"Unknown controller '{resolved}'. Available: {available}.")
 
     def _client(name: str) -> UniFiOSClient:
         """Build a per-call UniFi OS client for the named controller.
@@ -373,55 +424,47 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # rather than changing any managed state, and the same login backs the other
     # console read tools. If logging in were classified mutating, read-only mode
     # would lose the one tool that still answers when Network is down.
-    @audited("get_console_health", mutates=False)
+    @audited("get_console_health", mutates=False, risk="low")
     async def get_console_health(controller: str = "default") -> str:
         """Diagnose the gateway's two layers separately: UniFi OS and Network.
 
-        Start here when anything UniFi-related is failing. Every other tool in
-        this server talks to the UniFi Network *application*; this one also
-        checks the UniFi OS *console* underneath it, so it can tell you whether
-        the box is down, the application is down, or your credentials are wrong
-        — three very different problems that otherwise look identical.
+        Start here when anything UniFi is failing: it tells a down console, a down
+        Network application and bad credentials apart.
 
         Side effects: None (read-only, two GET probes).
 
-        Returns a record with:
-        - ``state``: one of ``healthy``, ``network_app_starting``,
-          ``network_app_down``, ``credentials_invalid``,
-          ``console_unreachable``, ``unknown``.
-        - ``unifi_os`` / ``network_app``: per-layer status words.
-        - ``summary``: plain-language explanation of what is wrong.
-        - ``next_step``: the recommended action, or ``null`` when healthy.
-        - ``checks``: the raw probe results (path + HTTP status) behind the
-          verdict, so the reasoning is auditable.
-        - ``network_app_version``: the Network app version, when it reported one.
-
-        Note on the ``network_app_down`` verdict: UniFi OS handles routing, so
-        the Network application being down does **not** mean the internet is
-        down. It means configuration and monitoring are unavailable.
+        Returns ``state`` (``healthy``, ``network_app_starting``,
+        ``network_app_down``, ``credentials_invalid``, ``console_unreachable``,
+        ``unknown``), ``unifi_os`` and ``network_app`` status words, ``summary``,
+        ``next_step`` (null when healthy), the raw ``checks`` behind the verdict,
+        and ``network_app_version`` when reported. ``unknown`` means inconclusive,
+        never an outage. ``network_app_down`` does not mean the internet is down:
+        routing continues, only configuration and monitoring are unavailable.
 
         Example: get_console_health(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
-        registry.get(controller)
+        try:
+            registry.allowed_name(controller)
+        except KeyError as exc:
+            return err(str(exc))
         if settings.stub_mode:
             return format_json(_stub_health())
         try:
             client = _client(controller)
         except KeyError as exc:
-            return err(safe_error(exc))
-        site = _controller_config(controller).site
+            return err(str(exc))
+        ctrl = _controller_config(controller)
         try:
             console = await client.probe_console()
             network = await client.probe_network_app_status()
-            serving = await client.probe_network_serving(site)
+            serving = await client.probe_network_serving(ctrl.site)
         finally:
             await client.aclose()
 
-        verdict = _classify(console, network, serving)
+        verdict = _classify(console, network, serving, ctrl.api_key_problem)
         verdict["checks"] = [console.as_dict(), network.as_dict(), serving.as_dict()]
 
         # The Network app only reports its version in the status envelope while
@@ -440,33 +483,28 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         return format_json(verdict)
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_console_info", mutates=False)
+    @audited("get_console_info", mutates=False, risk="low")
     async def get_console_info(controller: str = "default") -> str:
         """Show UniFi OS console identity and connectivity, independent of Network.
 
-        Answers from the UniFi OS layer, so it keeps working while the UniFi
-        Network application is down. Useful for confirming the box itself is
-        alive, which model it is, and whether it still has internet and cloud
-        connectivity.
+        Works while the Network application is down.
 
         Side effects: None (read-only).
 
-        Returns ``model`` (hardware short name), ``name``, ``mac``,
-        ``device_state``, ``device_error_code``, ``has_internet``,
-        ``cloud_connected``, ``remote_access_enabled``, ``sso_enabled``, and
-        ``installed_apps`` (application inventory reported by the console).
-
-        This firmware's UniFi OS API exposes **no CPU, memory, or disk
-        metrics** — those fields are absent by design here rather than
-        fabricated. Read storage from the console UI if you need it.
+        Returns ``model``, ``name``, ``mac``, ``device_state``,
+        ``device_error_code``, ``has_internet``, ``cloud_connected``,
+        ``remote_access_enabled``, ``sso_enabled`` and ``installed_apps``. No CPU,
+        memory or disk metrics: this API does not expose them.
 
         Example: get_console_info(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
-        registry.get(controller)
+        try:
+            registry.allowed_name(controller)
+        except KeyError as exc:
+            return err(str(exc))
         if settings.stub_mode:
             return format_json(
                 {
@@ -481,7 +519,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         try:
             client = _client(controller)
         except KeyError as exc:
-            return err(safe_error(exc))
+            return err(str(exc))
         try:
             system = await client.probe_console()
             apps = await client.probe_apps()
@@ -532,39 +570,32 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         return format_json(info)
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_console_firmware", mutates=False)
+    @audited("get_console_firmware", mutates=False, risk="low")
     async def get_console_firmware(controller: str = "default") -> str:
         """Show UniFi OS firmware and available-update state.
 
-        Requires a **console session**, not the Network API key: UniFi OS's own
-        endpoints do not accept ``X-API-Key``. Set ``UNIFI_OS_USERNAME`` and
-        ``UNIFI_OS_PASSWORD`` to enable this tool. Without them it returns a
-        clear configuration error rather than a bare 401.
-
-        UNVERIFIED RESPONSE SHAPE: the endpoint is confirmed to exist on
-        UCG-Fiber / UniFi OS 5.1.19 (it answers 401 rather than 404 without a
-        session), but its response body has not been observed — no console
-        credentials were available when this tool was written. The raw body is
-        passed through untransformed rather than reshaped against a guessed
-        schema.
+        Needs ``UNIFI_OS_USERNAME`` and ``UNIFI_OS_PASSWORD`` (a console session,
+        not the API key); without them it returns a configuration error. The
+        response body has not been observed on real hardware, so it is passed
+        through unchanged under ``firmware``.
 
         Side effects: None (read-only, plus a login if no session is active).
-
-        Returns the console's raw firmware/update record under ``firmware``.
 
         Example: get_console_firmware(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
-        registry.get(controller)
+        try:
+            registry.allowed_name(controller)
+        except KeyError as exc:
+            return err(str(exc))
         if settings.stub_mode:
             return format_json({"firmware": {"version": "5.1.19"}, "stub_mode": True})
         try:
             client = _client(controller)
         except KeyError as exc:
-            return err(safe_error(exc))
+            return err(str(exc))
         try:
             body = await client.get_session_json(FIRMWARE_UPDATE_PATH)
         except UniFiOSAuthError as exc:

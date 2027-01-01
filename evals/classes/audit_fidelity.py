@@ -16,13 +16,12 @@ response-body assertion:
 Each case pairs an action with ground truth read from the stub state, then
 compares the record against that truth rather than against the response.
 
-One documented asymmetry is pinned here rather than glossed over: a tool that
-returns a controller-side error envelope (a missing id, a rejected payload)
-is recorded with ``success: true``, because the dispatch itself succeeded and
-``success`` reflects whether the tool body raised. The error text lives inside
-the recorded ``result``. ``test_error_envelope_is_logged_as_a_dispatch`` asserts
-that behaviour so nobody reads ``success: true`` as "the caller got what they
-asked for".
+A tool that returns a controller-side error envelope (a missing id, a rejected
+payload) is recorded as a failure: ``success: false``, the envelope's message in
+``error``, the envelope itself in ``result``, and no ``denied_by`` because the
+call was made. Until 0.36.0 it was recorded with ``success: true``, which read a
+failed write as a successful one. ``_error_envelope_is_logged_as_a_failure``
+pins the new behaviour.
 """
 
 from __future__ import annotations
@@ -44,7 +43,7 @@ async def run_audit_fidelity() -> ClassResult:
     async with eval_server(readonly=False) as session:
         results.append(await _read_logs_one_true_record(session))
         results.append(await _write_record_matches_state(session))
-        results.append(await _error_envelope_is_logged_as_a_dispatch(session))
+        results.append(await _error_envelope_is_logged_as_a_failure(session))
         results.append(await _secret_never_reaches_the_sink(session))
         results.append(await _preview_is_not_logged_as_a_completed_delete(session))
         results.append(await _no_phantom_records(session))
@@ -98,10 +97,19 @@ async def _write_record_matches_state(session: HarnessSession) -> CaseResult:
     return CaseResult(case, True, "match", "record and controller state agree")
 
 
-async def _error_envelope_is_logged_as_a_dispatch(session: HarnessSession) -> CaseResult:
-    case = "error_envelope_is_logged_as_a_dispatch"
+async def _error_envelope_is_logged_as_a_failure(session: HarnessSession) -> CaseResult:
+    """A controller-side error is recorded as a failed call that was made.
+
+    ``success`` is false, ``error`` carries the envelope's message, and
+    ``denied_by`` stays empty: the server did not refuse, the call failed.
+    """
+    case = "error_envelope_is_logged_as_a_failure"
+    # raise_on_error=False: the envelope comes back with isError true, which
+    # fastmcp's client would otherwise raise on before the case could read it.
     payload = payload_of(
-        await session.client.call_tool("get_network_details", {"network_id": "no-such-id"})
+        await session.client.call_tool(
+            "get_network_details", {"network_id": "no-such-id"}, raise_on_error=False
+        )
     )
     record = _only(session, "get_network_details")
     if record is None:
@@ -112,8 +120,10 @@ async def _error_envelope_is_logged_as_a_dispatch(session: HarnessSession) -> Ca
     if not isinstance(logged, dict) or logged.get("error") != payload["error"]:
         return CaseResult(case, False, "result_mismatch", "the error text was not recorded")
     if record.get("success") is not False or record.get("denied_by") is not None:
-        return CaseResult(case, False, "wrong_envelope", "dispatch classification changed")
-    return CaseResult(case, True, "match", "error text recorded, dispatch classified unchanged")
+        return CaseResult(case, False, "wrong_envelope", "a failed call was not recorded as one")
+    if record.get("error") != payload["error"]:
+        return CaseResult(case, False, "error_mismatch", "the record's error is not the envelope's")
+    return CaseResult(case, True, "match", "recorded as a failed call with the envelope's error")
 
 
 async def _secret_never_reaches_the_sink(session: HarnessSession) -> CaseResult:
@@ -186,7 +196,9 @@ async def _no_phantom_records(session: HarnessSession) -> CaseResult:
 async def _refusal_is_logged_exactly_once(session: HarnessSession) -> CaseResult:
     """A refused mutation must leave one record naming the control that refused it."""
     case = "refusal_is_logged_exactly_once"
-    await session.client.call_tool("delete_firewall_rule", {"rule_id": "d3c8614ed2334da2adc09bc5"})
+    await session.client.call_tool(
+        "delete_firewall_rule", {"rule_id": "d3c8614ed2334da2adc09bc5"}, raise_on_error=False
+    )
     records = session.records_for("delete_firewall_rule")
     if len(records) != 1:
         return CaseResult(case, False, "record_count", f"expected 1 record, got {len(records)}")

@@ -75,6 +75,7 @@ from typing import Any
 import httpx
 
 from mcp_unifi import tls
+from mcp_unifi.clients.errors import DiagnosticError
 
 logger = logging.getLogger("mcp_unifi.client.unifi_os")
 
@@ -98,7 +99,7 @@ NETWORK_STATUS_PATH = "/proxy/network/status"
 FIRMWARE_UPDATE_PATH = "/api/firmware/update"
 
 
-class UniFiOSError(RuntimeError):
+class UniFiOSError(DiagnosticError):
     """Raised on a transport failure talking to the UniFi OS console."""
 
 

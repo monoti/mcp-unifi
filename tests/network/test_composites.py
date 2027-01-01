@@ -15,9 +15,13 @@ import httpx
 import pytest
 import respx
 from fastmcp import FastMCP
+from fastmcp.exceptions import ValidationError
 
+from mcp_unifi.clients.errors import DiagnosticError
 from mcp_unifi.clients.stubs import StubState
+from mcp_unifi.clients.zone_policy import PolicyBodyError
 from mcp_unifi.config import Settings
+from mcp_unifi.modules.network import composites
 from mcp_unifi.server import build_server
 from tests.network.conftest import BASE, _call
 
@@ -32,6 +36,27 @@ _DEFAULT_APGROUPS_BODY = [{"_id": "apg-default", "attr_hidden_id": "default", "n
 def _mock_default_apgroups() -> None:
     """Register a respx mock returning a single default AP group."""
     respx.get(APGROUPS_URL).mock(return_value=httpx.Response(200, json=_DEFAULT_APGROUPS_BODY))
+
+
+def _mock_lan_networks() -> None:
+    """Register the site's existing LAN, which the isolation composites check
+    ``main_lan_subnet`` against before writing anything."""
+    respx.get(f"{BASE}/rest/networkconf").mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"_id": "lan", "name": "Default", "ip_subnet": "192.168.1.1/24"}]}
+        )
+    )
+
+
+def _mock_lease_network() -> None:
+    """Register network ``n1``, which provision_homelab_service resolves the
+    caller's ``network_id`` against before anything is written."""
+    respx.get(f"{BASE}/rest/networkconf").mock(
+        return_value=httpx.Response(
+            200,
+            json={"data": [{"_id": "n1", "legacy_id": "6a0525dd18ec98252c8a0001", "name": "LAN"}]},
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -74,22 +99,22 @@ async def test_create_iot_network_no_isolation(stub_server: FastMCP, stub_state:
 
 
 async def test_create_iot_network_validates_vlan_range(stub_server: FastMCP) -> None:
-    result = await _call(
-        stub_server,
-        "create_iot_network",
-        {"name": "Bad", "vlan_id": 0, "passphrase": "x"},
-    )
-    assert "out of range" in result["error"]
+    # Refused by the input schema before the tool body runs.
+    with pytest.raises(ValidationError, match="vlan_id"):
+        await _call(
+            stub_server,
+            "create_iot_network",
+            {"name": "Bad", "vlan_id": 0, "passphrase": "x"},
+        )
 
 
 async def test_create_iot_network_rollback_on_wlan_failure(
     stub_settings: Settings, stub_state: StubState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """If WLAN creation fails after VLAN, the VLAN must be rolled back."""
-    from mcp_unifi.clients.unifi import UniFiError
 
     def boom(_payload: dict[str, Any]) -> dict[str, Any]:
-        raise UniFiError("simulated WLAN failure")
+        raise DiagnosticError("simulated WLAN failure")
 
     monkeypatch.setattr(stub_state, "create_wlan", boom)
 
@@ -114,10 +139,9 @@ async def test_create_iot_network_rollback_on_firewall_failure(
     stub_settings: Settings, stub_state: StubState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """If firewall creation fails, both the WLAN AND VLAN must be rolled back."""
-    from mcp_unifi.clients.unifi import UniFiError
 
     def boom(_payload: dict[str, Any]) -> dict[str, Any]:
-        raise UniFiError("simulated firewall failure")
+        raise DiagnosticError("simulated firewall failure")
 
     monkeypatch.setattr(stub_state, "create_firewall_rule", boom)
 
@@ -142,10 +166,9 @@ async def test_create_iot_network_rollback_on_vlan_failure(
     stub_settings: Settings, stub_state: StubState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """If VLAN creation itself fails, nothing was created and rollback is empty."""
-    from mcp_unifi.clients.unifi import UniFiError
 
     def boom(_payload: dict[str, Any]) -> dict[str, Any]:
-        raise UniFiError("simulated VLAN failure")
+        raise DiagnosticError("simulated VLAN failure")
 
     monkeypatch.setattr(stub_state, "create_network", boom)
 
@@ -163,6 +186,8 @@ async def test_create_iot_network_rollback_on_vlan_failure(
 async def test_create_iot_network_subnet_override(
     stub_server: FastMCP, stub_state: StubState
 ) -> None:
+    # The trusted subnet must belong to a network on the site (finding C4).
+    stub_state.networks[0]["ip_subnet"] = "172.16.0.1/24"
     result = await _call(
         stub_server,
         "create_iot_network",
@@ -190,6 +215,7 @@ async def test_create_iot_network_subnet_override(
 @respx.mock
 async def test_real_iot_network_full_flow(real_server: FastMCP) -> None:
     _mock_default_apgroups()
+    _mock_lan_networks()
     respx.post(f"{BASE}/rest/networkconf").mock(
         return_value=httpx.Response(200, json={"data": [{"_id": "net-id"}]})
     )
@@ -214,6 +240,7 @@ async def test_real_iot_network_rolls_back_on_wlan_failure(
     real_server: FastMCP,
 ) -> None:
     _mock_default_apgroups()
+    _mock_lan_networks()
     respx.post(f"{BASE}/rest/networkconf").mock(
         return_value=httpx.Response(200, json={"data": [{"_id": "rb-net"}]})
     )
@@ -237,6 +264,7 @@ async def test_real_iot_network_rolls_back_firewall_and_wlan(
 ) -> None:
     """Firewall rule fails after WLAN: both WLAN and VLAN must be cleaned up."""
     _mock_default_apgroups()
+    _mock_lan_networks()
     respx.post(f"{BASE}/rest/networkconf").mock(
         return_value=httpx.Response(200, json={"data": [{"_id": "rb-net"}]})
     )
@@ -268,6 +296,7 @@ async def test_real_iot_network_rollback_records_delete_failure(
 ) -> None:
     """Rollback should be best-effort: delete failures are logged, not raised."""
     _mock_default_apgroups()
+    _mock_lan_networks()
     respx.post(f"{BASE}/rest/networkconf").mock(
         return_value=httpx.Response(200, json={"data": [{"_id": "stuck-net"}]})
     )
@@ -357,10 +386,9 @@ async def test_provision_homelab_service_rollback_on_firewall_failure(
     stub_settings: Settings, stub_state: StubState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """If firewall creation fails after the lease, the lease is rolled back."""
-    from mcp_unifi.clients.unifi import UniFiError
 
     def boom(_payload: dict[str, Any]) -> dict[str, Any]:
-        raise UniFiError("simulated firewall failure")
+        raise DiagnosticError("simulated firewall failure")
 
     monkeypatch.setattr(stub_state, "create_firewall_rule", boom)
 
@@ -388,10 +416,9 @@ async def test_provision_homelab_service_rollback_on_port_forward_failure(
     stub_settings: Settings, stub_state: StubState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """If a port-forward fails, the firewall rule and lease must both roll back."""
-    from mcp_unifi.clients.unifi import UniFiError
 
     def boom(_payload: dict[str, Any]) -> dict[str, Any]:
-        raise UniFiError("simulated port-forward failure")
+        raise DiagnosticError("simulated port-forward failure")
 
     monkeypatch.setattr(stub_state, "create_port_forward", boom)
 
@@ -419,10 +446,9 @@ async def test_provision_homelab_service_rollback_on_lease_failure(
     stub_settings: Settings, stub_state: StubState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Lease failure means nothing was created and rollback is empty."""
-    from mcp_unifi.clients.unifi import UniFiError
 
     def boom(_payload: dict[str, Any]) -> dict[str, Any]:
-        raise UniFiError("simulated lease failure")
+        raise DiagnosticError("simulated lease failure")
 
     monkeypatch.setattr(stub_state, "create_dhcp_lease", boom)
 
@@ -492,21 +518,21 @@ async def test_create_guest_network_happy_path(stub_server: FastMCP, stub_state:
 
 
 async def test_create_guest_network_validates_vlan(stub_server: FastMCP) -> None:
-    result = await _call(
-        stub_server,
-        "create_guest_network",
-        {"name": "X", "ssid": "X", "passphrase": "p", "vlan_id": 1},
-    )
-    assert "out of range" in result["error"]
+    # Refused by the input schema before the tool body runs.
+    with pytest.raises(ValidationError, match="vlan_id"):
+        await _call(
+            stub_server,
+            "create_guest_network",
+            {"name": "X", "ssid": "X", "passphrase": "p", "vlan_id": 1},
+        )
 
 
 async def test_create_guest_network_rollback_on_wlan_failure(
     stub_settings: Settings, stub_state: StubState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from mcp_unifi.clients.unifi import UniFiError
 
     def boom(_payload: dict[str, Any]) -> dict[str, Any]:
-        raise UniFiError("simulated WLAN failure")
+        raise DiagnosticError("simulated WLAN failure")
 
     monkeypatch.setattr(stub_state, "create_wlan", boom)
 
@@ -529,10 +555,9 @@ async def test_create_guest_network_rollback_on_wlan_failure(
 async def test_create_guest_network_rollback_on_vlan_failure(
     stub_settings: Settings, stub_state: StubState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from mcp_unifi.clients.unifi import UniFiError
 
     def boom(_payload: dict[str, Any]) -> dict[str, Any]:
-        raise UniFiError("simulated VLAN failure")
+        raise DiagnosticError("simulated VLAN failure")
 
     monkeypatch.setattr(stub_state, "create_network", boom)
 
@@ -555,6 +580,7 @@ async def test_create_guest_network_rollback_on_vlan_failure(
 async def test_real_provision_homelab_service_full_flow(real_server: FastMCP) -> None:
     # The lease step is an upsert: it looks the MAC up first and creates
     # only when the controller has no user record for it (issue #124).
+    _mock_lease_network()
     respx.get(f"{BASE}/list/user").mock(return_value=httpx.Response(200, json={"data": []}))
     respx.post(f"{BASE}/rest/user").mock(
         return_value=httpx.Response(200, json={"data": [{"_id": "lease1"}]})
@@ -588,6 +614,7 @@ async def test_real_provision_homelab_service_rolls_back_on_pf_failure(
 ) -> None:
     # The lease step is an upsert: it looks the MAC up first and creates
     # only when the controller has no user record for it (issue #124).
+    _mock_lease_network()
     respx.get(f"{BASE}/list/user").mock(return_value=httpx.Response(200, json={"data": []}))
     respx.post(f"{BASE}/rest/user").mock(
         return_value=httpx.Response(200, json={"data": [{"_id": "lease-x"}]})
@@ -624,6 +651,7 @@ async def test_real_provision_homelab_service_rolls_back_on_pf_failure(
 @respx.mock
 async def test_real_create_guest_network_full_flow(real_server: FastMCP) -> None:
     _mock_default_apgroups()
+    _mock_lan_networks()
     respx.post(f"{BASE}/rest/networkconf").mock(
         return_value=httpx.Response(200, json={"data": [{"_id": "gn"}]})
     )
@@ -747,6 +775,7 @@ def _echoing_wlanconf() -> None:
 @respx.mock
 async def test_real_iot_network_redacts_created_wlan_record(real_server: FastMCP) -> None:
     _mock_default_apgroups()
+    _mock_lan_networks()
     respx.post(f"{BASE}/rest/networkconf").mock(
         return_value=httpx.Response(200, json={"data": [{"_id": "net-id", "name": "IoT"}]})
     )
@@ -772,6 +801,7 @@ async def test_real_iot_network_redacts_created_wlan_record(real_server: FastMCP
 @respx.mock
 async def test_real_guest_network_redacts_created_wlan_record(real_server: FastMCP) -> None:
     _mock_default_apgroups()
+    _mock_lan_networks()
     respx.post(f"{BASE}/rest/networkconf").mock(
         return_value=httpx.Response(200, json={"data": [{"_id": "gnet-id", "name": "Guest"}]})
     )
@@ -808,6 +838,7 @@ async def test_real_iot_network_rollback_partial_redacts_passphrase(
     gets pasted into an issue or a chat.
     """
     _mock_default_apgroups()
+    _mock_lan_networks()
     respx.post(f"{BASE}/rest/networkconf").mock(
         return_value=httpx.Response(200, json={"data": [{"_id": "rb-net"}]})
     )
@@ -835,6 +866,7 @@ async def test_real_guest_network_rollback_partial_redacts_passphrase(
     real_server: FastMCP,
 ) -> None:
     _mock_default_apgroups()
+    _mock_lan_networks()
     respx.post(f"{BASE}/rest/networkconf").mock(
         return_value=httpx.Response(200, json={"data": [{"_id": "grb-net"}]})
     )
@@ -926,3 +958,370 @@ async def test_provision_homelab_service_for_a_known_client_upserts_the_lease(
     assert "error" not in result, result
     assert result["lease"]["_id"] == known["_id"]
     assert any(lease["_id"] == known["_id"] for lease in stub_state.list_dhcp_leases())
+
+
+# ---------------------------------------------------------------------------
+# Rollback only undoes what the call did (finding C1)
+# ---------------------------------------------------------------------------
+
+
+async def test_provision_rollback_restores_a_reservation_that_existed_before(
+    stub_server: FastMCP, stub_state: StubState
+) -> None:
+    """The NAS already holds a reservation. A provision that fails later must
+    put its old values back, not clear it."""
+    nas = next(u for u in stub_state.dhcp_leases if u["mac"] == "aa:bb:cc:00:00:03")
+    before = dict(nas)
+    stub_state.fail_next("create_firewall_rule", DiagnosticError("injected"))
+
+    result = await _call(
+        stub_server,
+        "provision_homelab_service",
+        {
+            "name": "plex",
+            "mac": "aa:bb:cc:00:00:03",
+            "ip": "192.168.1.50",
+            "network_id": stub_state.networks[0]["_id"],
+            "ports": [32400],
+        },
+    )
+
+    assert "firewall_rule" in result["error"]
+    assert nas == before
+    lease_action = next(a for a in result["rolled_back"] if "dhcp_lease" in a)
+    assert lease_action["restored"] is True
+    assert lease_action["restored_fields"] == ["fixed_ip", "name"]
+    assert "deleted" not in lease_action
+
+
+async def test_provision_rollback_on_a_known_client_clears_only_its_own_reservation(
+    stub_server: FastMCP, stub_state: StubState
+) -> None:
+    """A known client with no reservation: rollback clears the reservation
+    this call made, puts the client's name back, and says which keys it
+    could not remove."""
+    client = stub_state.clients[0]
+    stub_state.fail_next("create_firewall_rule", DiagnosticError("injected"))
+
+    result = await _call(
+        stub_server,
+        "provision_homelab_service",
+        {
+            "name": "plex",
+            "mac": client["mac"],
+            "ip": "192.168.1.51",
+            "network_id": stub_state.networks[0]["_id"],
+            "ports": [32400],
+        },
+    )
+
+    assert "error" in result
+    assert all(u["mac"] != client["mac"] for u in stub_state.list_dhcp_leases())
+    assert client["name"] == "Pete's MacBook"
+    lease_action = next(a for a in result["rolled_back"] if "dhcp_lease" in a)
+    assert lease_action["not_restored"] == ["fixed_ip", "network_id"]
+
+
+# ---------------------------------------------------------------------------
+# Inputs are checked before the first write; a policy-body error rolls back
+# (finding C2)
+# ---------------------------------------------------------------------------
+
+
+async def test_zone_based_provision_with_a_bad_port_writes_nothing(
+    stub_server: FastMCP, stub_state: StubState
+) -> None:
+    stub_state.zone_firewall.migrate()
+    before = [dict(u) for u in stub_state.list_dhcp_leases()]
+    result = await _call(
+        stub_server,
+        "provision_homelab_service",
+        {
+            "name": "svc",
+            "mac": "de:ad:be:ef:00:01",
+            "ip": "192.168.1.77",
+            "network_id": stub_state.networks[0]["_id"],
+            "ports": [70000],
+        },
+    )
+    assert "70000" in result["error"]
+    assert [dict(u) for u in stub_state.list_dhcp_leases()] == before
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_provision_with_a_bad_ip_is_refused_up_front(
+    stub_server: FastMCP, stub_state: StubState, dry_run: bool
+) -> None:
+    before = [dict(u) for u in stub_state.list_dhcp_leases()]
+    result = await _call(
+        stub_server,
+        "provision_homelab_service",
+        {
+            "name": "svc",
+            "mac": "de:ad:be:ef:00:01",
+            "ip": "192.168.1.300",
+            "network_id": stub_state.networks[0]["_id"],
+            "dry_run": dry_run,
+        },
+    )
+    assert "not an IPv4 address" in result["error"]
+    assert [dict(u) for u in stub_state.list_dhcp_leases()] == before
+
+
+@pytest.mark.parametrize("tool", ["create_iot_network", "create_guest_network"])
+async def test_zone_based_isolation_with_a_bad_main_lan_writes_nothing(
+    stub_server: FastMCP, stub_state: StubState, tool: str
+) -> None:
+    stub_state.zone_firewall.migrate()
+    counts = (len(stub_state.networks), len(stub_state.wlans))
+    args: dict[str, Any] = {
+        "name": "iot",
+        "vlan_id": 50,
+        "passphrase": "hunter2hunter2",
+        "main_lan_subnet": "192.168.1.0/24 lan",
+    }
+    if tool == "create_guest_network":
+        args["ssid"] = "guest-wifi"
+    result = await _call(stub_server, tool, args)
+    assert "not an IPv4 subnet" in result["error"]
+    assert (len(stub_state.networks), len(stub_state.wlans)) == counts
+
+
+@pytest.mark.parametrize("tool", ["create_iot_network", "create_guest_network"])
+async def test_policy_body_error_rolls_back_the_isolation_composites(
+    stub_server: FastMCP,
+    stub_state: StubState,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+) -> None:
+    """``PolicyBodyError`` is a ``ValueError``; it used to escape the
+    ``except UniFiError`` and leave the new SSID broadcasting."""
+
+    async def _refuse(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise PolicyBodyError("not an address, subnet or range")
+
+    monkeypatch.setattr(composites, "isolation_policy", _refuse)
+    stub_state.zone_firewall.migrate()
+    counts = (len(stub_state.networks), len(stub_state.wlans))
+    args: dict[str, Any] = {"name": "iot", "vlan_id": 50, "passphrase": "hunter2hunter2"}
+    if tool == "create_guest_network":
+        args["ssid"] = "guest-wifi"
+
+    result = await _call(stub_server, tool, args)
+
+    assert "firewall_policy" in result["error"]
+    assert {next(iter(a.keys() - {"deleted"})) for a in result["rolled_back"]} == {
+        "wlan",
+        "network",
+    }
+    assert (len(stub_state.networks), len(stub_state.wlans)) == counts
+
+
+async def test_policy_body_error_rolls_back_provision(
+    stub_server: FastMCP, stub_state: StubState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _refuse(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise PolicyBodyError("port 0 out of range (1-65535)")
+
+    monkeypatch.setattr(composites, "service_policy", _refuse)
+    stub_state.zone_firewall.migrate()
+    before = [dict(u) for u in stub_state.list_dhcp_leases()]
+
+    result = await _call(
+        stub_server,
+        "provision_homelab_service",
+        {
+            "name": "svc",
+            "mac": "de:ad:be:ef:00:01",
+            "ip": "192.168.1.77",
+            "network_id": stub_state.networks[0]["_id"],
+            "ports": [8080],
+        },
+    )
+
+    assert "firewall_policy" in result["error"]
+    assert [dict(u) for u in stub_state.list_dhcp_leases()] == before
+
+
+# ---------------------------------------------------------------------------
+# The trusted subnet must be a network on the site (finding C4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("tool", ["create_iot_network", "create_guest_network"])
+async def test_isolation_toward_a_subnet_no_network_uses_is_refused(
+    stub_server: FastMCP, stub_state: StubState, tool: str, dry_run: bool
+) -> None:
+    """The site's LAN is 192.168.86.0/24, so the default 192.168.1.0/24
+    isolates nothing. Refuse, and name the subnets that do exist."""
+    stub_state.networks[0]["ip_subnet"] = "192.168.86.1/24"
+    counts = (len(stub_state.networks), len(stub_state.wlans), len(stub_state.firewall_rules))
+    args: dict[str, Any] = {
+        "name": "iot",
+        "vlan_id": 50,
+        "passphrase": "hunter2hunter2",
+        "dry_run": dry_run,
+    }
+    if tool == "create_guest_network":
+        args["ssid"] = "guest-wifi"
+
+    result = await _call(stub_server, tool, args)
+
+    assert "overlaps no network" in result["error"]
+    assert "192.168.86.0/24" in result["error"]
+    assert (
+        len(stub_state.networks),
+        len(stub_state.wlans),
+        len(stub_state.firewall_rules),
+    ) == counts
+
+
+async def test_iot_without_isolation_skips_the_main_lan_check(
+    stub_server: FastMCP, stub_state: StubState
+) -> None:
+    stub_state.networks[0]["ip_subnet"] = "192.168.86.1/24"
+    result = await _call(
+        stub_server,
+        "create_iot_network",
+        {"name": "iot", "vlan_id": 50, "passphrase": "hunter2hunter2", "isolate": False},
+    )
+    assert "error" not in result, result
+
+
+# ---------------------------------------------------------------------------
+# Derived subnets are validated (finding C12)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("tool", ["create_iot_network", "create_guest_network"])
+async def test_vlan_id_that_breaks_the_subnet_template_is_refused(
+    stub_server: FastMCP, stub_state: StubState, tool: str, dry_run: bool
+) -> None:
+    counts = (len(stub_state.networks), len(stub_state.wlans))
+    args: dict[str, Any] = {
+        "name": "iot",
+        "vlan_id": 300,
+        "passphrase": "hunter2hunter2",
+        "dry_run": dry_run,
+    }
+    if tool == "create_guest_network":
+        args["ssid"] = "guest-wifi"
+    result = await _call(stub_server, tool, args)
+    assert "10.0.300.1/24" in result["error"]
+    assert "IOT_SUBNET_TEMPLATE" in result["error"]
+    assert (len(stub_state.networks), len(stub_state.wlans)) == counts
+
+
+# ---------------------------------------------------------------------------
+# audit_open_ports (finding C11)
+# ---------------------------------------------------------------------------
+
+
+async def test_audit_reports_a_wan_accept_rule_that_also_admits_new_connections(
+    stub_server: FastMCP, stub_state: StubState
+) -> None:
+    stub_state.firewall_rules.append(
+        {
+            "_id": "ssh-in",
+            "name": "SSH in",
+            "ruleset": "WAN_IN",
+            "action": "accept",
+            "enabled": True,
+            "protocol": "tcp",
+            "dst_port": "22",
+            "state_new": True,
+            "state_established": True,
+            "state_related": True,
+        }
+    )
+    result = await _call(stub_server, "audit_open_ports")
+    names = [r["name"] for r in result["wan_accept_rules"]]
+    assert names == ["SSH in"]  # the seeded established/related rule stays filtered
+
+
+@respx.mock
+async def test_real_iot_network_does_not_roll_back_around_an_unknown_outcome(
+    real_server: FastMCP,
+) -> None:
+    """The WLAN POST timed out after sending: it may exist, pointing at the network.
+
+    Deleting the network would leave that SSID pointing at nothing while the
+    report said "rolled back". Nothing is undone, and the envelope names what
+    exists and what may.
+    """
+    _mock_default_apgroups()
+    _mock_lan_networks()
+    respx.post(f"{BASE}/rest/networkconf").mock(
+        return_value=httpx.Response(200, json={"data": [{"_id": "uk-net"}]})
+    )
+    respx.post(f"{BASE}/rest/wlanconf").mock(side_effect=httpx.ReadTimeout("read timed out"))
+    net_delete = respx.delete(f"{BASE}/rest/networkconf/uk-net").mock(
+        return_value=httpx.Response(200)
+    )
+    result = await _call(
+        real_server, "create_iot_network", {"name": "IoT", "vlan_id": 41, "passphrase": "pp-1"}
+    )
+    assert result["outcome_unknown"] == "wlan"
+    assert "outcome is unknown" in result["error"]
+    assert result["rolled_back"] == []
+    assert result["rollback_complete"] is False
+    assert result["partial"]["network"]["_id"] == "uk-net"
+    assert not net_delete.called
+
+
+@respx.mock
+async def test_real_iot_network_rolls_back_when_the_write_never_connected(
+    real_server: FastMCP,
+) -> None:
+    _mock_default_apgroups()
+    _mock_lan_networks()
+    respx.post(f"{BASE}/rest/networkconf").mock(
+        return_value=httpx.Response(200, json={"data": [{"_id": "ct-net"}]})
+    )
+    respx.post(f"{BASE}/rest/wlanconf").mock(side_effect=httpx.ConnectTimeout("no route"))
+    net_delete = respx.delete(f"{BASE}/rest/networkconf/ct-net").mock(
+        return_value=httpx.Response(200)
+    )
+    result = await _call(
+        real_server, "create_iot_network", {"name": "IoT", "vlan_id": 42, "passphrase": "pp-2"}
+    )
+    assert "outcome_unknown" not in result
+    assert net_delete.called
+    assert result["rollback_complete"] is True
+
+
+@respx.mock
+async def test_real_iot_network_says_when_rollback_left_something(
+    real_server: FastMCP,
+) -> None:
+    _mock_default_apgroups()
+    _mock_lan_networks()
+    respx.post(f"{BASE}/rest/networkconf").mock(
+        return_value=httpx.Response(200, json={"data": [{"_id": "lf-net"}]})
+    )
+    respx.post(f"{BASE}/rest/wlanconf").mock(return_value=httpx.Response(500, text="boom"))
+    respx.delete(f"{BASE}/rest/networkconf/lf-net").mock(return_value=httpx.Response(500))
+    result = await _call(
+        real_server, "create_iot_network", {"name": "IoT", "vlan_id": 43, "passphrase": "pp-3"}
+    )
+    assert result["rollback_complete"] is False
+    assert any(a.get("deleted") is False for a in result["rolled_back"])
+
+
+@respx.mock
+async def test_real_iot_network_counts_an_unaddressable_create_as_left_behind(
+    real_server: FastMCP,
+) -> None:
+    """A VLAN that landed with no id cannot be rolled back, and the envelope says so."""
+    _mock_default_apgroups()
+    _mock_lan_networks()
+    respx.post(f"{BASE}/rest/networkconf").mock(
+        return_value=httpx.Response(200, json={"data": [{"name": "IoT"}]})
+    )
+    result = await _call(
+        real_server, "create_iot_network", {"name": "IoT", "vlan_id": 44, "passphrase": "pp-4"}
+    )
+    assert "no _id returned" in result["error"]
+    assert result["rollback_complete"] is False

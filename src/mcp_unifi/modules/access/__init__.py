@@ -18,6 +18,7 @@ Every tool follows the same conventions as the Network and Protect modules:
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,13 @@ from mcp_unifi.clients.errors import safe_error
 from mcp_unifi.clients.unifi import UniFiError
 from mcp_unifi.dispatcher import resolve_backend
 from mcp_unifi.modules._audit import audited
+from mcp_unifi.modules._params import (
+    AccessResultFilter,
+    CredentialTypeFilter,
+    LookbackHours,
+    NonNegativeDays,
+    ResultLimit,
+)
 from mcp_unifi.modules.network._common import format_json as _format_json
 from mcp_unifi.modules.network._common import make_err
 from mcp_unifi.redaction import redact
@@ -46,7 +54,9 @@ def format_json(data: object) -> str:
     records carry ``pass_code`` and similar; routing every response through
     :func:`redact` closes the door, policy, device, and user reads too, so no
     Access record can surface a secret-shaped field unredacted. Redaction is
-    idempotent, so the explicit calls that remain are harmless.
+    idempotent, so the explicit calls that remain are harmless. The shared
+    serialiser also neutralises controller text (door, user and visitor
+    names, event messages) the same way for every module; see ADR 0013.
     """
     return _format_json(redact(data))
 
@@ -58,6 +68,46 @@ EVENT_RESULTS: frozenset[str] = frozenset({"granted", "denied"})
 #: enumeration to filter against when audits ask about specific credential
 #: classes (e.g. "all NFC cards expiring soon").
 CREDENTIAL_TYPES: frozenset[str] = frozenset({"nfc", "pin", "mobile"})
+
+
+#: Upper bounds the read tools enforce, matching the Network module's
+#: ``hours`` (720 = 30 days) and ``limit`` (1000) bounds.
+MAX_HOURS_BACK = 720
+MAX_LIMIT = 1000
+
+#: Most events ``summarize_access_activity`` aggregates. The result says so
+#: when the window held more.
+SUMMARY_EVENT_CAP = 500
+
+#: An ``expires_at`` below this is not a plausible epoch-millisecond value
+#: (it is before 1973). It is more likely seconds, or 0 meaning "no expiry",
+#: so it is reported as unparseable rather than as a credential that expired
+#: in 1970.
+_MIN_EXPIRES_AT_MS = 100_000_000_000
+
+
+def _bounds_error(*, hours_back: int | None = None, limit: int | None = None) -> str | None:
+    """Return the error message for an out-of-range ``hours_back`` or ``limit``."""
+    if hours_back is not None and not 1 <= hours_back <= MAX_HOURS_BACK:
+        return f"hours_back must be between 1 and {MAX_HOURS_BACK}"
+    if limit is not None and not 1 <= limit <= MAX_LIMIT:
+        return f"limit must be between 1 and {MAX_LIMIT}"
+    return None
+
+
+def _expiry_ms(value: object) -> int | None:
+    """Return ``value`` as epoch milliseconds, or ``None`` when it is not one.
+
+    Accepts ints and finite floats (not bools, which are ints in Python, and
+    not strings or anything else) at or above :data:`_MIN_EXPIRES_AT_MS`.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value < _MIN_EXPIRES_AT_MS:
+        return None
+    return int(value)
 
 
 def _hours_window(hours_back: int) -> tuple[int, int]:
@@ -76,21 +126,20 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # ------------------------------------------------------------------
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_doors", mutates=False)
+    @audited("list_doors", mutates=False, risk="low")
     async def list_doors(controller: str = "default") -> str:
         """List every door bonded to the Access controller.
 
         Side effects: None (read-only).
 
-        Returns one record per door with ``id``, ``name``, ``location``,
-        ``hub_id``, ``locked``, ``online``, ``door_position_status``,
-        ``lock_status``, and ``last_activity`` (epoch ms).
+        Returns per door ``id``, ``name``, ``location``, ``hub_id``, ``locked``,
+        ``online``, ``door_position_status``, ``lock_status`` and
+        ``last_activity`` (epoch ms).
 
         Example: list_doors(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller, "access")
@@ -100,15 +149,13 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_door", mutates=False)
+    @audited("get_door", mutates=False, risk="low")
     async def get_door(door_id: str, controller: str = "default") -> str:
         """Fetch one door's full record by ID.
 
         Side effects: None (read-only).
 
-        Returns the same fields as one entry in ``list_doors`` plus the live
-        lock and position status. Useful for confirming a door is online
-        before reading recent events against it.
+        A ``list_doors`` entry plus live lock and position status.
 
         Example: get_door(door_id="abc...", controller="default")
 
@@ -127,14 +174,13 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_door_groups", mutates=False)
+    @audited("list_door_groups", mutates=False, risk="low")
     async def list_door_groups(controller: str = "default") -> str:
         """List every door group defined on the controller.
 
         Side effects: None (read-only).
 
-        Door groups bundle doors for access-policy assignment. Returns
-        ``id``, ``name``, ``door_ids``, and ``description``.
+        Returns ``id``, ``name``, ``door_ids`` and ``description``.
 
         Example: list_door_groups(controller="default")
 
@@ -153,16 +199,14 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # ------------------------------------------------------------------
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_access_policies", mutates=False)
+    @audited("list_access_policies", mutates=False, risk="low")
     async def list_access_policies(controller: str = "default") -> str:
         """List every access policy on the controller.
 
         Side effects: None (read-only).
 
-        Each policy ties a schedule (e.g. business hours), one or more door
-        groups, and a set of users / credential types. Returns ``id``,
-        ``name``, ``type``, ``schedule``, ``door_group_ids``, ``user_ids``,
-        ``credential_types``, ``active``.
+        Returns ``id``, ``name``, ``type``, ``schedule``, ``door_group_ids``,
+        ``user_ids``, ``credential_types`` and ``active``.
 
         Example: list_access_policies(controller="default")
 
@@ -177,15 +221,13 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_access_policy", mutates=False)
+    @audited("get_access_policy", mutates=False, risk="low")
     async def get_access_policy(policy_id: str, controller: str = "default") -> str:
         """Fetch one access policy's full record by ID.
 
         Side effects: None (read-only).
 
-        Same shape as one entry from ``list_access_policies``. Useful when
-        auditing why a specific user can or cannot badge into a specific door
-        at a specific time.
+        Same shape as a ``list_access_policies`` entry.
 
         Example: get_access_policy(policy_id="pol...", controller="default")
 
@@ -208,16 +250,15 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # ------------------------------------------------------------------
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_credentials", mutates=False)
+    @audited("list_credentials", mutates=False, risk="medium")
     async def list_credentials(controller: str = "default") -> str:
         """List every credential enrolled in the Access controller.
 
         Side effects: None (read-only).
 
-        Returns one record per credential with ``id``, ``type`` (``nfc``,
-        ``pin``, or ``mobile``), ``label``, ``user_id``, ``status``,
-        ``issued_at`` (ms), and ``expires_at`` (ms or null for non-expiring
-        mobile credentials).
+        Returns per credential ``id``, ``type`` (``nfc``, ``pin``, ``mobile``),
+        ``label``, ``user_id``, ``status``, ``issued_at`` and ``expires_at`` (ms,
+        or null when it never expires).
 
         Example: list_credentials(controller="default")
 
@@ -235,15 +276,14 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_credential", mutates=False)
+    @audited("get_credential", mutates=False, risk="medium")
     async def get_credential(credential_id: str, controller: str = "default") -> str:
         """Fetch one credential's full record by ID.
 
         Side effects: None (read-only).
 
-        Same shape as one entry from ``list_credentials`` plus any
-        type-specific fields (``card_id`` for NFC, ``pin_length`` for PIN,
-        ``device_label`` for mobile).
+        A ``list_credentials`` entry plus type fields (``pin_length``,
+        ``device_label``); an NFC ``card_id`` is redacted.
 
         Example: get_credential(credential_id="cred...", controller="default")
 
@@ -262,28 +302,26 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("audit_expiring_credentials", mutates=False)
+    @audited("audit_expiring_credentials", mutates=False, risk="medium")
     async def audit_expiring_credentials(
-        days_ahead: int = 30,
-        credential_type: str = "",
+        days_ahead: NonNegativeDays = 30,
+        credential_type: CredentialTypeFilter = "",
         controller: str = "default",
     ) -> str:
         """Return credentials expiring within ``days_ahead`` days.
 
         Side effects: None (read-only).
 
-        Iterates ``list_credentials`` client-side and filters to those whose
-        ``expires_at`` falls inside the window ``[now, now + days_ahead]``.
-        Credentials with no ``expires_at`` (typical for mobile credentials)
-        are excluded. Each entry includes ``days_until_expiry`` so the LLM
-        can sort and summarise without re-doing the math.
+        Each match carries ``days_until_expiry``. Credentials with no expiry are
+        only counted (``no_expiry_count``); ``already_expired`` (with
+        ``days_since_expiry``) and ``unparseable_expiry`` (not epoch ms) are
+        listed so nothing is skipped.
 
         Example: audit_expiring_credentials(days_ahead=14)
 
         Args:
             days_ahead: Look-ahead window in days. Defaults to 30.
-            credential_type: Optional ``"nfc"``, ``"pin"``, or ``"mobile"``
-                filter. Empty (default) returns every type.
+            credential_type: ``"nfc"``, ``"pin"`` or ``"mobile"``. Empty = all.
             controller: Name of the UniFi controller to target.
         """
         if days_ahead < 0:
@@ -299,18 +337,39 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
 
         now_ms = int(time.time() * 1000)
         horizon_ms = now_ms + days_ahead * 86_400 * 1000
+        day_ms = 86_400 * 1000
         expiring: list[dict[str, Any]] = []
+        already_expired: list[dict[str, Any]] = []
+        unparseable: list[dict[str, Any]] = []
+        no_expiry = 0
         for cred in credentials:
             if credential_type and cred.get("type") != credential_type:
                 continue
-            expires_at = cred.get("expires_at")
-            if not isinstance(expires_at, int):
+            raw_expiry = cred.get("expires_at")
+            if raw_expiry is None:
+                no_expiry += 1
                 continue
-            if now_ms <= expires_at <= horizon_ms:
+            expires_at = _expiry_ms(raw_expiry)
+            if expires_at is None:
+                unparseable.append(
+                    {
+                        "id": cred.get("id"),
+                        "type": cred.get("type"),
+                        "label": cred.get("label"),
+                        "user_id": cred.get("user_id"),
+                        "expires_at": raw_expiry,
+                    }
+                )
+            elif expires_at < now_ms:
                 annotated = dict(cred)
-                annotated["days_until_expiry"] = max(0, (expires_at - now_ms) // (86_400 * 1000))
+                annotated["days_since_expiry"] = (now_ms - expires_at) // day_ms
+                already_expired.append(annotated)
+            elif expires_at <= horizon_ms:
+                annotated = dict(cred)
+                annotated["days_until_expiry"] = (expires_at - now_ms) // day_ms
                 expiring.append(annotated)
-        expiring.sort(key=lambda c: c.get("expires_at", 0))
+        expiring.sort(key=lambda c: c["expires_at"])
+        already_expired.sort(key=lambda c: c["expires_at"], reverse=True)
         return format_json(
             {
                 "horizon_days": days_ahead,
@@ -321,6 +380,11 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
                 # tool, so it needs its own call — the 0.19.2 pass wired the
                 # two obvious credential readers and missed this one.
                 "credentials": redact(expiring),
+                "already_expired_count": len(already_expired),
+                "already_expired": redact(already_expired),
+                "unparseable_expiry_count": len(unparseable),
+                "unparseable_expiry": redact(unparseable),
+                "no_expiry_count": no_expiry,
             }
         )
 
@@ -329,20 +393,15 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # ------------------------------------------------------------------
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_visitors", mutates=False)
+    @audited("list_visitors", mutates=False, risk="medium")
     async def list_visitors(controller: str = "default") -> str:
         """List every visitor pass on the controller (active and expired).
 
         Side effects: None (read-only).
 
-        Returns one record per visitor with ``id``, ``first_name``,
-        ``last_name``, ``full_name``, ``email``, ``host_user_id``,
-        ``valid_from`` (ms), ``valid_until`` (ms), and ``status``.
-
-        ``pass_code`` is **redacted** to ``"[REDACTED]"``. It is the code that
-        opens the door, not the record's identifier — ``id`` is, and ``id``
-        still comes back, so ``get_visitor`` and every other lookup still
-        work. Read the code from the Access UI if you need to reissue it.
+        Returns per visitor ``id``, ``first_name``, ``last_name``, ``full_name``,
+        ``email``, ``host_user_id``, ``valid_from``, ``valid_until`` (ms) and
+        ``status``. ``pass_code`` (the door code) is always ``"[REDACTED]"``.
 
         Example: list_visitors(controller="default")
 
@@ -357,14 +416,13 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_visitor", mutates=False)
+    @audited("get_visitor", mutates=False, risk="medium")
     async def get_visitor(visitor_id: str, controller: str = "default") -> str:
         """Fetch one visitor pass's full record by ID.
 
         Side effects: None (read-only).
 
-        Same shape as one entry from ``list_visitors`` plus any per-pass
-        purpose / notes, with ``pass_code`` redacted for the same reason.
+        A ``list_visitors`` entry plus purpose and notes; ``pass_code`` redacted.
 
         Example: get_visitor(visitor_id="vis...", controller="default")
 
@@ -387,35 +445,31 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # ------------------------------------------------------------------
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_access_events", mutates=False)
+    @audited("list_access_events", mutates=False, risk="medium")
     async def list_access_events(
-        hours_back: int = 24,
-        result: str = "",
+        hours_back: LookbackHours = 24,
+        result: AccessResultFilter = "",
         door_id: str = "",
-        limit: int = 100,
+        limit: ResultLimit = 100,
         controller: str = "default",
     ) -> str:
         """List badge-scan / door events with filters.
 
         Side effects: None (read-only).
 
-        Returns events whose timestamp falls inside the last ``hours_back``
-        hours. ``result`` filters to ``"granted"`` or ``"denied"``; empty
-        returns both. ``door_id`` narrows to one door.
-
         Example: list_access_events(hours_back=6, result="denied", limit=20)
 
         Args:
-            hours_back: Look-back window in hours. Defaults to 24.
-            result: Optional ``"granted"`` or ``"denied"`` filter. Empty
-                (default) returns both.
-            door_id: Optional door ``id`` filter. Empty returns events
-                across every door.
-            limit: Maximum events returned. Defaults to 100.
+            hours_back: Look-back window in hours (1 to 720). Defaults to 24.
+            result: ``"granted"`` or ``"denied"``. Empty (default) = both.
+            door_id: One door's ``id``. Empty = every door.
+            limit: Max events (1 to 1000). Defaults to 100.
             controller: Name of the UniFi controller to target.
         """
         if result and result not in EVENT_RESULTS:
             return err(f"result {result!r} not in {sorted(EVENT_RESULTS)}")
+        if msg := _bounds_error(hours_back=hours_back, limit=limit):
+            return err(msg)
         try:
             backend = resolve_backend(registry, controller, "access")
             start_ms, end_ms = _hours_window(hours_back)
@@ -428,24 +482,24 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_recent_access_events", mutates=False)
+    @audited("get_recent_access_events", mutates=False, risk="medium")
     async def get_recent_access_events(
-        limit: int = 20,
+        limit: ResultLimit = 20,
         controller: str = "default",
     ) -> str:
         """Return the most recent N events across every door.
 
-        Side effects: None (read-only).
-
-        Convenience wrapper around ``list_access_events`` with a 24-hour
-        window and no filters. Useful for "what just happened" triage.
+        Side effects: None (read-only). ``list_access_events`` over 24 hours,
+        unfiltered.
 
         Example: get_recent_access_events(limit=10)
 
         Args:
-            limit: Maximum events returned. Defaults to 20.
+            limit: Max events (1 to 1000). Defaults to 20.
             controller: Name of the UniFi controller to target.
         """
+        if msg := _bounds_error(limit=limit):
+            return err(msg)
         try:
             backend = resolve_backend(registry, controller, "access")
             start_ms, end_ms = _hours_window(24)
@@ -456,38 +510,50 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("summarize_access_activity", mutates=False)
+    @audited("summarize_access_activity", mutates=False, risk="medium")
     async def summarize_access_activity(
-        hours_back: int = 24,
+        hours_back: LookbackHours = 24,
         controller: str = "default",
     ) -> str:
         """Aggregate badge events by door, user, and outcome.
 
         Side effects: None (read-only).
 
-        Pulls events over the last ``hours_back`` hours (cap 500 to keep the
-        summary tractable) and rolls them up into counts so the LLM can
-        answer "who used which door how often" without re-aggregating
-        client-side. Returns ``total``, ``granted``, ``denied``, plus
-        ``by_door`` and ``by_user`` maps.
+        Returns ``total``, ``granted``, ``denied``, ``other``, ``by_door`` and
+        ``by_user`` over the newest 500 events at most; ``truncated: true`` means
+        the window held more, so narrow ``hours_back`` for exact counts.
 
         Example: summarize_access_activity(hours_back=24)
 
         Args:
-            hours_back: Look-back window in hours. Defaults to 24.
+            hours_back: Look-back window in hours (1 to 720). Defaults to 24.
             controller: Name of the UniFi controller to target.
         """
+        if msg := _bounds_error(hours_back=hours_back):
+            return err(msg)
         try:
             backend = resolve_backend(registry, controller, "access")
             start_ms, end_ms = _hours_window(hours_back)
-            events = await backend.list_events(start_ms, end_ms, 500)
+            # Ask for one more than the cap so a window that held exactly the
+            # cap is not reported as truncated.
+            fetched = await backend.list_events(start_ms, end_ms, SUMMARY_EVENT_CAP + 1)
         except UniFiError as exc:
             logger.exception("summarize_access_activity failed")
             return err(safe_error(exc))
 
+        # Newest first in our code rather than trusting the controller's order,
+        # so the cap always drops the oldest events.
+        fetched = sorted(
+            fetched,
+            key=lambda e: e["timestamp"] if isinstance(e.get("timestamp"), (int, float)) else 0,
+            reverse=True,
+        )
+        truncated = len(fetched) > SUMMARY_EVENT_CAP
+        events = fetched[:SUMMARY_EVENT_CAP]
+
         total = len(events)
         granted = sum(1 for e in events if e.get("result") == "granted")
-        denied = total - granted
+        denied = sum(1 for e in events if e.get("result") == "denied")
         by_door: dict[str, dict[str, Any]] = {}
         by_user: dict[str, dict[str, Any]] = {}
         for evt in events:
@@ -509,42 +575,47 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             if evt.get("result") == "denied":
                 user_bucket["denied"] += 1
 
-        return format_json(
-            {
-                "hours_back": hours_back,
-                "total": total,
-                "granted": granted,
-                "denied": denied,
-                "by_door": sorted(by_door.values(), key=lambda d: d["total"], reverse=True),
-                "by_user": sorted(by_user.values(), key=lambda u: u["total"], reverse=True),
-            }
-        )
+        summary: dict[str, Any] = {
+            "hours_back": hours_back,
+            "total": total,
+            "granted": granted,
+            "denied": denied,
+            "other": total - granted - denied,
+            "truncated": truncated,
+            "by_door": sorted(by_door.values(), key=lambda d: d["total"], reverse=True),
+            "by_user": sorted(by_user.values(), key=lambda u: u["total"], reverse=True),
+        }
+        if truncated:
+            summary["note"] = (
+                f"The window held more than {SUMMARY_EVENT_CAP} events. Counts cover "
+                f"only the newest {SUMMARY_EVENT_CAP}; use a smaller hours_back for "
+                "exact totals."
+            )
+        return format_json(summary)
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_failed_access_attempts", mutates=False)
+    @audited("list_failed_access_attempts", mutates=False, risk="medium")
     async def list_failed_access_attempts(
-        hours_back: int = 24,
+        hours_back: LookbackHours = 24,
         door_id: str = "",
-        limit: int = 100,
+        limit: ResultLimit = 100,
         controller: str = "default",
     ) -> str:
         """Return only ``result == "denied"`` events within the window.
 
-        Side effects: None (read-only).
-
-        Convenience wrapper around ``list_access_events`` for security audits.
-        Each entry includes ``reason`` (e.g. ``"expired"``, ``"off-hours"``,
-        ``"unknown_pin"``) so the LLM can summarise the cause distribution.
+        Side effects: None (read-only). Each entry has a ``reason`` (e.g.
+        ``"expired"``, ``"off-hours"``, ``"unknown_pin"``).
 
         Example: list_failed_access_attempts(hours_back=12, door_id="abc...")
 
         Args:
-            hours_back: Look-back window in hours. Defaults to 24.
-            door_id: Optional door ``id`` filter. Empty returns denials
-                across every door.
-            limit: Maximum events returned. Defaults to 100.
+            hours_back: Look-back window in hours (1 to 720). Defaults to 24.
+            door_id: One door's ``id``. Empty = every door.
+            limit: Max events (1 to 1000). Defaults to 100.
             controller: Name of the UniFi controller to target.
         """
+        if msg := _bounds_error(hours_back=hours_back, limit=limit):
+            return err(msg)
         try:
             backend = resolve_backend(registry, controller, "access")
             start_ms, end_ms = _hours_window(hours_back)
@@ -561,16 +632,15 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # ------------------------------------------------------------------
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_access_devices", mutates=False)
+    @audited("list_access_devices", mutates=False, risk="low")
     async def list_access_devices(controller: str = "default") -> str:
         """List hubs, readers, relays, and intercoms bonded to the controller.
 
         Side effects: None (read-only).
 
-        Returns one record per device with ``id``, ``type`` (``hub`` or
-        ``reader``), ``model``, ``name``, ``mac``, ``ip``, ``online``,
-        ``firmware_version``, and (for readers) the ``door_id`` and
-        ``hub_id`` they belong to.
+        Returns per device ``id``, ``type``, ``model``, ``name``, ``mac``, ``ip``,
+        ``online``, ``firmware_version``, and for readers ``door_id`` and
+        ``hub_id``.
 
         Example: list_access_devices(controller="default")
 
@@ -585,15 +655,13 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_access_device", mutates=False)
+    @audited("get_access_device", mutates=False, risk="low")
     async def get_access_device(device_id: str, controller: str = "default") -> str:
         """Fetch one Access device's full record by ID.
 
         Side effects: None (read-only).
 
-        Same shape as one entry from ``list_access_devices``. Useful for
-        checking firmware version, online status, or hub assignment on a
-        specific reader.
+        Same shape as a ``list_access_devices`` entry.
 
         Example: get_access_device(device_id="dev...", controller="default")
 
@@ -616,16 +684,15 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     # ------------------------------------------------------------------
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_access_system_info", mutates=False)
+    @audited("get_access_system_info", mutates=False, risk="low")
     async def get_access_system_info(controller: str = "default") -> str:
         """Return controller version, license tier, and capacity.
 
         Side effects: None (read-only).
 
-        Returns ``version``, ``release_channel``, ``license`` (with
-        ``doors_used``, ``doors_max``, ``users_used``, ``users_max``),
-        ``controller_id``, ``uptime_seconds``. Useful for surfacing licence
-        ceilings before suggesting enrolling more doors / users.
+        Returns ``version``, ``release_channel``, ``license`` (``doors_used``,
+        ``doors_max``, ``users_used``, ``users_max``), ``controller_id`` and
+        ``uptime_seconds``.
 
         Example: get_access_system_info(controller="default")
 
@@ -640,15 +707,14 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_access_users", mutates=False)
+    @audited("list_access_users", mutates=False, risk="medium")
     async def list_access_users(controller: str = "default") -> str:
         """List every user enrolled in the Access system.
 
         Side effects: None (read-only).
 
-        Returns one record per user with ``id``, ``first_name``, ``last_name``,
-        ``full_name``, ``email``, ``status``, ``employee_number``, and
-        ``credential_ids`` (cross-reference with ``list_credentials``).
+        Returns per user ``id``, ``first_name``, ``last_name``, ``full_name``,
+        ``email``, ``status``, ``employee_number`` and ``credential_ids``.
 
         Example: list_access_users(controller="default")
 

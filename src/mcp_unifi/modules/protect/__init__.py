@@ -20,17 +20,27 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 import time
 from typing import TYPE_CHECKING, Any
 
 from mcp_unifi.annotations import CREATE, READ_ONLY, WRITE_IDEMPOTENT
-from mcp_unifi.clients.errors import safe_error
+from mcp_unifi.clients.errors import outcome_unknown, safe_error
 from mcp_unifi.clients.unifi import UniFiError
 from mcp_unifi.dispatcher import resolve_backend
 from mcp_unifi.modules._audit import audited
+from mcp_unifi.modules._params import (
+    LookbackHours,
+    MotionSensitivity,
+    NonNegativeDays,
+    RecordingMode,
+    ResultLimit,
+    SmartDetectType,
+)
+from mcp_unifi.modules.network._common import finish_once_started, make_err
 from mcp_unifi.modules.network._common import format_json as _format_json
-from mcp_unifi.modules.network._common import make_err
 from mcp_unifi.redaction import redact
+from mcp_unifi.untrusted import Verbatim
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -49,6 +59,8 @@ def format_json(data: object) -> str:
     id validator in :mod:`mcp_unifi.clients.ids` is the only reason a response
     here cannot be a Network record. Redacting on the way out is the second
     layer, and it is the same layer the Network module already applies.
+    The shared serialiser also neutralises controller text (camera names,
+    doorbell messages) the same way for every module; see ADR 0013.
     """
     return _format_json(redact(data))
 
@@ -60,11 +72,87 @@ RECORDING_MODES: frozenset[str] = frozenset({"always", "motion", "never"})
 SMART_DETECT_TYPES: frozenset[str] = frozenset({"person", "vehicle", "animal", "package"})
 
 
+#: Upper bounds the read tools enforce, matching the Network module's
+#: ``hours`` (720 = 30 days) and ``limit`` (1000) bounds.
+MAX_HOURS_BACK = 720
+MAX_LIMIT = 1000
+
+#: Largest image the snapshot and thumbnail tools will return. A 4K JPEG is
+#: around 1 to 2 MB; the base64 payload rides inside a tool response the model
+#: has to read, so anything far past that is a wrong body, not a picture.
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+
+#: Every JPEG starts with these three bytes (SOI marker plus the next marker's
+#: 0xFF). A login page or JSON error body does not.
+_JPEG_MAGIC = b"\xff\xd8\xff"
+
+
+def _bounds_error(*, hours_back: int | None = None, limit: int | None = None) -> str | None:
+    """Return the error message for an out-of-range ``hours_back`` or ``limit``."""
+    if hours_back is not None and not 1 <= hours_back <= MAX_HOURS_BACK:
+        return f"hours_back must be between 1 and {MAX_HOURS_BACK}"
+    if limit is not None and not 1 <= limit <= MAX_LIMIT:
+        return f"limit must be between 1 and {MAX_LIMIT}"
+    return None
+
+
+def _image_body(data: bytes) -> Verbatim:
+    """Base64 of a camera image, marked to pass the text sanitiser untouched.
+
+    The image is the answer, and a base64 body is far over the per-string cap
+    the sanitiser applies to controller text (a 1 MB JPEG is 1.4 million
+    characters). Its alphabet holds nothing the sanitiser removes, and
+    :func:`_image_error` has already bounded its size, so marking it
+    :class:`~mcp_unifi.untrusted.Verbatim` is safe.
+    """
+    return Verbatim(base64.b64encode(data).decode())
+
+
+def _image_error(data: bytes, what: str) -> str | None:
+    """Return an error message when ``data`` is not a JPEG of acceptable size."""
+    if len(data) > MAX_IMAGE_BYTES:
+        return (
+            f"{what} is {len(data)} bytes, over the {MAX_IMAGE_BYTES} byte limit; not returning it"
+        )
+    if not data.startswith(_JPEG_MAGIC):
+        return (
+            f"{what} did not come back as a JPEG ({len(data)} bytes, "
+            f"starting {data[:4].hex() or 'empty'}); the controller may have "
+            "returned an error page"
+        )
+    return None
+
+
+def _newest_first(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort events by ``start``, newest first. The controller's order is not relied on."""
+
+    def start(evt: dict[str, Any]) -> float:
+        value = evt.get("start")
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
+    return sorted(events, key=start, reverse=True)
+
+
 def _hours_window(hours_back: int) -> tuple[int, int]:
     """Return ``(start_ms, end_ms)`` covering the last ``hours_back`` hours."""
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - max(hours_back, 0) * 3600 * 1000
     return start_ms, end_ms
+
+
+def _page_limit_error(fetched: int, matched: int, hours_back: int) -> str | None:
+    """Why "no matching events" cannot be claimed, or ``None`` when it can.
+
+    The filters run on one page of the newest events. A full page with no match
+    says nothing about the older events in the window, so ``[]`` would read as
+    a quiet camera.
+    """
+    if matched or fetched < MAX_LIMIT:
+        return None
+    return (
+        f"none of the {MAX_LIMIT} newest events match, and Protect returns at most that many, "
+        f"so older events in the last {hours_back} h were not read. Use a smaller hours_back."
+    )
 
 
 def _filter_by_camera(events: list[dict[str, Any]], camera_id: str) -> list[dict[str, Any]]:
@@ -73,27 +161,50 @@ def _filter_by_camera(events: list[dict[str, Any]], camera_id: str) -> list[dict
     return [e for e in events if e.get("camera") == camera_id]
 
 
+_VERSION = re.compile(r"^(\d+(?:\.\d+)*)(.*)$")
+
+
+def _behind(current: str, latest: str) -> bool:
+    """``True`` when ``current`` is older than ``latest``.
+
+    The leading dotted numbers compare as numbers, so a camera on a beta build
+    newer than the published one (``4.73.1-beta.1`` against ``4.72.38``) is not
+    reported as "update waiting". On equal numbers a suffixed prerelease is
+    older than the plain release. Anything without leading numbers falls back
+    to "differs".
+    """
+    cur, lat = _VERSION.match(current), _VERSION.match(latest)
+    if cur is None or lat is None:
+        return current != latest
+    cur_nums = [int(p) for p in cur.group(1).split(".")]
+    lat_nums = [int(p) for p in lat.group(1).split(".")]
+    width = max(len(cur_nums), len(lat_nums))  # "4.72" is "4.72.0"
+    cur_nums += [0] * (width - len(cur_nums))
+    lat_nums += [0] * (width - len(lat_nums))
+    if cur_nums != lat_nums:
+        return cur_nums < lat_nums
+    return bool(cur.group(2)) and not lat.group(2)
+
+
 def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> None:
     """Register every Protect tool on ``mcp``."""
     err = make_err(settings)
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_cameras", mutates=False)
+    @audited("list_cameras", mutates=False, risk="low")
     async def list_cameras(controller: str = "default") -> str:
         """List every camera bonded to the Protect controller.
 
         Side effects: None (read-only).
 
-        Returns one record per camera with ``id``, ``name``, ``model``,
-        ``mac``, ``host``, ``state``, ``isConnected``, ``isDoorbell``, plus
-        the nested ``recordingSettings``, ``motionSettings``, ``privacyMask``,
-        and ``stats`` blocks the UniFi Protect API surfaces.
+        Returns per camera ``id``, ``name``, ``model``, ``mac``, ``host``,
+        ``state``, ``isConnected``, ``isDoorbell``, ``recordingSettings``,
+        ``motionSettings``, ``privacyMask`` and ``stats``.
 
         Example: list_cameras(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller, "protect")
@@ -103,22 +214,19 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_camera", mutates=False)
+    @audited("get_camera", mutates=False, risk="low")
     async def get_camera(camera_id: str, controller: str = "default") -> str:
         """Fetch a single camera's full record by ID.
 
         Side effects: None (read-only).
 
-        Returns the full camera record (same shape as one entry from
-        ``list_cameras``) including current recording mode, motion sensitivity,
-        privacy-mask state, and the most recent ``lastMotion`` timestamp.
+        Same shape as a ``list_cameras`` entry, with ``lastMotion``.
 
         Example: get_camera(camera_id="65f...", controller="default")
 
         Args:
             camera_id: The Protect ``id`` (or ``_id``) from ``list_cameras``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller, "protect")
@@ -131,107 +239,190 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_motion_events", mutates=False)
+    @audited("list_camera_firmware", mutates=False, risk="low")
+    async def list_camera_firmware(controller: str = "default") -> str:
+        """Report each camera's firmware and whether an update is waiting.
+
+        Side effects: None (read-only). A report only: Protect installs camera
+        firmware itself and no Protect API can start an update.
+
+        Returns ``{"cameras", "summary", "note", "firmware_data"}``; each camera
+        has ``id``, ``name``, ``model``, ``mac``, ``state``, ``isConnected``,
+        ``firmwareVersion``, ``latestFirmwareVersion``, ``isUpdating`` and
+        ``update_available`` (``null`` = unknown, not "no update"). With
+        ``protect_api="integration"`` there is no firmware data
+        (``firmware_data: "unavailable"``).
+
+        Example: list_camera_firmware(controller="default")
+
+        Args:
+            controller: Name of the UniFi controller to target.
+        """
+        try:
+            backend = resolve_backend(registry, controller, "protect")
+            cameras = await backend.list_cameras()
+        except UniFiError as exc:
+            logger.exception("list_camera_firmware failed")
+            return err(safe_error(exc))
+        # The official Integration API (v1) has no firmware fields at all, so
+        # on that surface an absent version means "cannot see", never "none".
+        client = getattr(backend, "client", None)
+        on_integration = getattr(client, "api_mode", "internal") == "integration"
+        rows: list[dict[str, Any]] = []
+        for cam in cameras:
+            current = cam.get("firmwareVersion")
+            latest = cam.get("latestFirmwareVersion")
+            available = (
+                _behind(current, latest)
+                if isinstance(current, str) and isinstance(latest, str) and current and latest
+                else None
+            )
+            rows.append(
+                {
+                    "id": cam.get("id") or cam.get("_id"),
+                    "name": cam.get("name"),
+                    "model": cam.get("model") or cam.get("type"),
+                    "mac": cam.get("mac"),
+                    "state": cam.get("state"),
+                    "isConnected": cam.get("isConnected"),
+                    "firmwareVersion": current,
+                    "latestFirmwareVersion": latest,
+                    "isUpdating": cam.get("isUpdating"),
+                    "update_available": available,
+                }
+            )
+        waiting = sum(1 for r in rows if r["update_available"] is True)
+        updating = sum(1 for r in rows if r["isUpdating"] is True)
+        unknown = sum(1 for r in rows if r["update_available"] is None)
+        summary = (
+            f"{len(rows)} camera(s): {waiting} with an update waiting, {updating} updating now"
+        )
+        if on_integration:
+            summary = (
+                f"{len(rows)} camera(s). Firmware state is not available on the "
+                "Protect Integration API (protect_api='integration'); with "
+                "protect_api='internal' this report can show it"
+            )
+        elif unknown:
+            summary += f", {unknown} without version data"
+        return format_json(
+            {
+                "cameras": rows,
+                "summary": summary + ".",
+                "firmware_data": "unavailable" if on_integration else "internal_api",
+                "note": (
+                    "Protect installs camera firmware itself; this server cannot "
+                    "start a camera update."
+                ),
+            }
+        )
+
+    @mcp.tool(annotations=READ_ONLY)
+    @audited("list_motion_events", mutates=False, risk="low")
     async def list_motion_events(
         camera_id: str = "",
-        limit: int = 50,
-        hours_back: int = 24,
+        limit: ResultLimit = 50,
+        hours_back: LookbackHours = 24,
         controller: str = "default",
     ) -> str:
         """List motion events in the last ``hours_back`` hours.
 
         Side effects: None (read-only).
 
-        Filters Protect's event stream to entries with ``type == "motion"``
-        within the requested window. ``camera_id`` narrows the result set to
-        one camera; an empty string returns motion across every bonded camera.
-
         Example: list_motion_events(camera_id="65f...", limit=20, hours_back=6)
 
         Args:
-            camera_id: Protect camera ``id``. Empty (default) returns motion
-                across all cameras.
-            limit: Maximum number of events returned. Defaults to 50.
-            hours_back: Look-back window in hours from now. Defaults to 24.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            camera_id: Protect camera ``id``. Empty (default) = every camera.
+            limit: Max events, newest first (1 to 1000). Defaults to 50.
+            hours_back: Look-back window in hours (1 to 720). Defaults to 24.
+            controller: Name of the UniFi controller to target.
         """
+        if msg := _bounds_error(hours_back=hours_back, limit=limit):
+            return err(msg)
         try:
             backend = resolve_backend(registry, controller, "protect")
             start_ms, end_ms = _hours_window(hours_back)
-            events = await backend.list_events(["motion"], start_ms, end_ms, limit)
+            # The camera filter runs here, after the controller has applied
+            # its limit. Asking for only ``limit`` rows would let other
+            # cameras' newer events crowd out the ones wanted, so with a
+            # camera filter ask for the widest page, filter, sort, then cut.
+            fetch = MAX_LIMIT if camera_id else limit
+            events = await backend.list_events(["motion"], start_ms, end_ms, fetch)
+            fetched = len(events)
             events = _filter_by_camera(events, camera_id)
-            return format_json(events)
+            if camera_id and (msg := _page_limit_error(fetched, len(events), hours_back)):
+                return err(msg)
+            return format_json(_newest_first(events)[:limit])
         except UniFiError as exc:
             logger.exception("list_motion_events failed")
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_smart_detections", mutates=False)
+    @audited("list_smart_detections", mutates=False, risk="low")
     async def list_smart_detections(
-        detection_type: str = "person",
+        detection_type: SmartDetectType = "person",
         camera_id: str = "",
-        limit: int = 20,
-        hours_back: int = 24,
+        limit: ResultLimit = 20,
+        hours_back: LookbackHours = 24,
         controller: str = "default",
     ) -> str:
         """List smart-detection events (person, vehicle, animal, package).
 
         Side effects: None (read-only).
 
-        Filters Protect's event stream to ``type == "smartDetectZone"`` and
-        narrows to entries whose ``smartDetectTypes`` contain
-        ``detection_type``. Empty ``camera_id`` returns detections across all
-        cameras.
-
         Example: list_smart_detections(detection_type="person", hours_back=12)
 
         Args:
-            detection_type: One of ``"person"``, ``"vehicle"``, ``"animal"``,
-                ``"package"``. Defaults to ``"person"``.
-            camera_id: Protect camera ``id``. Empty (default) returns matches
-                across all cameras.
-            limit: Maximum number of events returned. Defaults to 20.
-            hours_back: Look-back window in hours. Defaults to 24.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            detection_type: ``"person"`` (default), ``"vehicle"``, ``"animal"`` or
+                ``"package"``.
+            camera_id: Protect camera ``id``. Empty (default) = every camera.
+            limit: Max events, newest first (1 to 1000). Defaults to 20.
+            hours_back: Look-back window in hours (1 to 720). Defaults to 24.
+            controller: Name of the UniFi controller to target.
         """
         if detection_type not in SMART_DETECT_TYPES:
             return err(f"detection_type {detection_type!r} not in {sorted(SMART_DETECT_TYPES)}")
+        if msg := _bounds_error(hours_back=hours_back, limit=limit):
+            return err(msg)
         try:
             backend = resolve_backend(registry, controller, "protect")
             start_ms, end_ms = _hours_window(hours_back)
-            raw = await backend.list_events(["smartDetectZone"], start_ms, end_ms, limit)
+            # The detection type and camera filters both run here, after the
+            # controller has applied its limit, so fetch the widest page,
+            # filter, sort, then cut. Fetching only ``limit`` rows would let
+            # other detection types crowd out the ones wanted.
+            raw = await backend.list_events(["smartDetectZone"], start_ms, end_ms, MAX_LIMIT)
             filtered = [evt for evt in raw if detection_type in (evt.get("smartDetectTypes") or [])]
             filtered = _filter_by_camera(filtered, camera_id)
-            return format_json(filtered)
+            if msg := _page_limit_error(len(raw), len(filtered), hours_back):
+                return err(msg)
+            return format_json(_newest_first(filtered)[:limit])
         except UniFiError as exc:
             logger.exception("list_smart_detections failed")
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_snapshot", mutates=False)
+    @audited("get_snapshot", mutates=False, risk="medium")
     async def get_snapshot(camera_id: str, controller: str = "default") -> str:
         """Fetch a current JPEG snapshot from a camera, base64-encoded.
 
         Side effects: None (read-only).
 
-        Returns ``{"camera_id": ..., "format": "jpeg", "data": "<base64>",
-        "size_bytes": ...}``. The JPEG payload is base64-encoded so it can
-        ride inside the JSON envelope all MCP tools return; decode with
-        ``base64.b64decode`` to get the raw image bytes.
+        Returns ``{"camera_id", "format": "jpeg", "data": "<base64>",
+        "size_bytes"}``. A body that is not a JPEG or is over 4 MiB is an error.
 
         Example: get_snapshot(camera_id="65f...", controller="default")
 
         Args:
             camera_id: Protect camera ``id``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller, "protect")
             data = await backend.get_snapshot(camera_id)
-            encoded = base64.b64encode(data).decode()
+            if msg := _image_error(data, "snapshot"):
+                return err(msg)
+            encoded = _image_body(data)
             return format_json(
                 {
                     "camera_id": camera_id,
@@ -245,28 +436,27 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("get_event_thumbnail", mutates=False)
+    @audited("get_event_thumbnail", mutates=False, risk="medium")
     async def get_event_thumbnail(event_id: str, controller: str = "default") -> str:
         """Fetch the JPEG thumbnail for a Protect event, base64-encoded.
 
         Side effects: None (read-only).
 
-        Same response shape as ``get_snapshot``, but keyed on the event
-        instead of the camera. Useful for previewing a motion or
-        smart-detection trigger without pulling the full clip.
+        Same shape and limits as ``get_snapshot``, keyed on the event.
 
         Example: get_event_thumbnail(event_id="evt123", controller="default")
 
         Args:
-            event_id: Protect event ``id`` from ``list_motion_events`` or
+            event_id: Event ``id`` from ``list_motion_events`` or
                 ``list_smart_detections``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller, "protect")
             data = await backend.get_event_thumbnail(event_id)
-            encoded = base64.b64encode(data).decode()
+            if msg := _image_error(data, "thumbnail"):
+                return err(msg)
+            encoded = _image_body(data)
             return format_json(
                 {
                     "event_id": event_id,
@@ -280,28 +470,28 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_recordings", mutates=False)
+    @audited("list_recordings", mutates=False, risk="low")
     async def list_recordings(
         camera_id: str,
-        hours_back: int = 24,
+        hours_back: LookbackHours = 24,
         controller: str = "default",
     ) -> str:
         """List Protect recordings for one camera over the last ``hours_back`` hours.
 
         Side effects: None (read-only).
 
-        Returns one record per stored clip segment with ``id``, ``start``,
-        ``end``, ``type``, and ``size`` (bytes). Useful for finding the
-        recording window around a specific motion event.
+        Returns per clip segment ``id``, ``start``, ``end``, ``type`` and ``size``
+        (bytes).
 
         Example: list_recordings(camera_id="65f...", hours_back=6)
 
         Args:
             camera_id: Protect camera ``id``.
-            hours_back: Look-back window in hours. Defaults to 24.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            hours_back: Look-back window in hours (1 to 720). Defaults to 24.
+            controller: Name of the UniFi controller to target.
         """
+        if msg := _bounds_error(hours_back=hours_back):
+            return err(msg)
         try:
             backend = resolve_backend(registry, controller, "protect")
             start_ms, end_ms = _hours_window(hours_back)
@@ -311,30 +501,25 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("set_camera_recording_mode", mutates=True)
+    @audited("set_camera_recording_mode", mutates=True, risk="high")
     async def set_camera_recording_mode(
         camera_id: str,
-        mode: str,
+        mode: RecordingMode,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
         """Set a camera's recording mode (``always``, ``motion``, or ``never``).
 
-        Side effects:
-        - PATCHes ``recordingSettings.mode`` on the camera. Takes effect
-          immediately; ``never`` halts new clip writes.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): effective at once;
+        ``never`` stops recording new clips.
 
         Example: set_camera_recording_mode(camera_id="65f...", mode="motion")
 
         Args:
             camera_id: Protect camera ``id``.
-            mode: One of ``"always"``, ``"motion"``, ``"never"``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            mode: ``"always"``, ``"motion"`` or ``"never"``.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         if mode not in RECORDING_MODES:
             return err(f"mode {mode!r} not in {sorted(RECORDING_MODES)}")
@@ -359,7 +544,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("set_camera_privacy_mode", mutates=True)
+    @audited("set_camera_privacy_mode", mutates=True, risk="high")
     async def set_camera_privacy_mode(
         camera_id: str,
         enabled: bool,
@@ -368,22 +553,16 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Toggle a camera's privacy mask (lens cover) on or off.
 
-        Side effects:
-        - PATCHes ``privacyMask.enabled`` on the camera. When ``True``, the
-          camera stops capturing video; clips are not recorded.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): ``True`` stops the
+        camera capturing; nothing is recorded.
 
         Example: set_camera_privacy_mode(camera_id="65f...", enabled=True)
 
         Args:
             camera_id: Protect camera ``id``.
-            enabled: ``True`` to engage the privacy mask, ``False`` to release
-                it.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            enabled: ``True`` engages the mask, ``False`` releases it.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         patch = {"privacyMask": {"enabled": enabled}}
         if dry_run:
@@ -409,31 +588,25 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
-    @audited("set_motion_sensitivity", mutates=True)
+    @audited("set_motion_sensitivity", mutates=True, risk="high")
     async def set_motion_sensitivity(
         camera_id: str,
-        sensitivity: int,
+        sensitivity: MotionSensitivity,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
         """Set a camera's motion sensitivity (0-100).
 
-        Side effects:
-        - PATCHes ``motionSettings.sensitivity``. Higher values trigger more
-          motion events; 0 effectively disables motion-based recording even
-          when ``recordingSettings.mode`` is ``"motion"``.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
+        Mutates controller state (``dry_run=True`` previews): higher means more
+        motion events; 0 effectively stops motion recording.
 
         Example: set_motion_sensitivity(camera_id="65f...", sensitivity=60)
 
         Args:
             camera_id: Protect camera ``id``.
-            sensitivity: Integer 0-100. Out-of-range values are rejected.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            sensitivity: Integer 0-100.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the change without applying it.
         """
         if not 0 <= sensitivity <= 100:
             return err(f"sensitivity {sensitivity} out of range (0-100)")
@@ -460,26 +633,27 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_doorbell_messages", mutates=False)
+    @audited("list_doorbell_messages", mutates=False, risk="low")
     async def list_doorbell_messages(controller: str = "default") -> str:
         """List doorbell cameras (those with ``isDoorbell=True``).
 
         Side effects: None (read-only).
 
-        Returns the subset of cameras that are doorbells. Useful as a
-        pre-step before configuring chime / message tools (future Phase 3.x
-        work). Each entry includes the camera's ``id``, ``name``, and
-        ``isConnected``.
+        Returns each doorbell's ``id``, ``name`` and ``isConnected``.
 
         Example: list_doorbell_messages(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller, "protect")
             cameras = await backend.list_cameras()
+            if cameras and not any("isDoorbell" in c for c in cameras):
+                return err(
+                    "no camera record carries the isDoorbell field on this Protect API, so "
+                    "doorbells cannot be told apart from other cameras; use list_cameras"
+                )
             doorbells = [
                 {
                     "id": c.get("id") or c.get("_id"),
@@ -495,88 +669,86 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
     @mcp.tool(annotations=CREATE)
-    @audited("provision_camera", mutates=True)
+    @audited("provision_camera", mutates=True, risk="high")
     async def provision_camera(
         camera_id: str,
-        recording_mode: str = "motion",
-        sensitivity: int = 50,
-        retention_days: int = 7,
-        privacy_enabled: bool = False,
+        recording_mode: RecordingMode | None = None,
+        sensitivity: MotionSensitivity | None = None,
+        retention_days: NonNegativeDays | None = None,
+        privacy_enabled: bool | None = None,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
         """Configure a camera end-to-end: recording mode + sensitivity + privacy.
 
-        Side effects:
-        - Step 1: PATCHes ``recordingSettings.mode`` and
-          ``recordingSettings.retentionDurationMs`` (computed from
-          ``retention_days`` * 86400000).
-        - Step 2: PATCHes ``motionSettings.sensitivity``.
-        - Step 3: PATCHes ``privacyMask.enabled``.
-        - Mutates controller state. Use dry_run=True to preview the change
-          without applying.
-        - Rollback: if step 2 or step 3 fails, the camera's original
-          recording, sensitivity, and privacy settings are restored from the
-          pre-call snapshot. The response includes ``rolled_back`` and
-          ``partial`` keys describing what was applied and what was
-          reverted.
+        Only the settings you pass change (at least one is required).
+
+        Mutates controller state (``dry_run=True`` returns each setting's
+        before and after):
+        - Applies recording mode and retention, then sensitivity, then the
+          privacy mask.
+        - Rollback: a step that errors or returns no camera record stops the run,
+          and the applied steps are restored from the pre-call snapshot. The
+          response has ``error`` naming ``failed_step``, ``rolled_back`` and
+          ``partial``.
 
         Example: provision_camera(camera_id="65f...", recording_mode="motion", sensitivity=60, retention_days=14)
 
         Args:
             camera_id: Protect camera ``id``.
-            recording_mode: One of ``"always"``, ``"motion"``, ``"never"``.
-                Defaults to ``"motion"``.
-            sensitivity: Motion sensitivity 0-100. Defaults to 50.
-            retention_days: Clip retention in days. Multiplied by 86,400,000
-                to derive ``retentionDurationMs``. Defaults to 7.
-            privacy_enabled: ``True`` engages the privacy mask after the
-                recording / sensitivity steps. Defaults to ``False``.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: Preview the change without applying it. Returns the
-                predicted change set.
+            recording_mode: ``"always"``, ``"motion"`` or ``"never"``. Omit to
+                keep.
+            sensitivity: Motion sensitivity 0-100. Omit to keep.
+            retention_days: Clip retention in days. Omit to keep.
+            privacy_enabled: ``True`` engages the privacy mask, ``False`` releases
+                it. Omit to keep.
+            controller: Name of the UniFi controller to target.
+            dry_run: Preview the before and after of each setting.
         """
-        if recording_mode not in RECORDING_MODES:
+        if recording_mode is not None and recording_mode not in RECORDING_MODES:
             return err(f"recording_mode {recording_mode!r} not in {sorted(RECORDING_MODES)}")
-        if not 0 <= sensitivity <= 100:
+        if sensitivity is not None and not 0 <= sensitivity <= 100:
             return err(f"sensitivity {sensitivity} out of range (0-100)")
-        if retention_days < 0:
+        if retention_days is not None and retention_days < 0:
             return err(f"retention_days {retention_days} must be >= 0")
-
-        retention_ms = retention_days * 86_400 * 1000
-        recording_patch: dict[str, Any] = {
-            "recordingSettings": {
-                "mode": recording_mode,
-                "retentionDurationMs": retention_ms,
-            }
-        }
-        sensitivity_patch: dict[str, Any] = {"motionSettings": {"sensitivity": sensitivity}}
-        privacy_patch: dict[str, Any] = {"privacyMask": {"enabled": privacy_enabled}}
-
-        if dry_run:
-            return format_json(
-                {
-                    "dry_run": True,
-                    "controller": controller,
-                    "would_update": {
-                        "camera_id": camera_id,
-                        "recording": recording_patch,
-                        "sensitivity": sensitivity_patch,
-                        "privacy": privacy_patch,
-                    },
-                    "summary": (
-                        f"Would provision camera {camera_id}: mode={recording_mode}, "
-                        f"sensitivity={sensitivity}, retention={retention_days}d, "
-                        f"privacy={privacy_enabled}"
-                    ),
-                    "note": (
-                        "Composite preview. Real apply rolls back to the "
-                        "pre-call snapshot on partial failure."
-                    ),
-                }
+        if (
+            recording_mode is None
+            and sensitivity is None
+            and retention_days is None
+            and privacy_enabled is None
+        ):
+            return err(
+                "provision_camera needs at least one of recording_mode, sensitivity, "
+                "retention_days or privacy_enabled; settings you leave out are not changed"
             )
 
+        # What the caller asked for, for the summaries.
+        asked: list[str] = []
+        if recording_mode is not None:
+            asked.append(f"mode={recording_mode}")
+        if sensitivity is not None:
+            asked.append(f"sensitivity={sensitivity}")
+        if retention_days is not None:
+            asked.append(f"retention={retention_days}d")
+        if privacy_enabled is not None:
+            asked.append(f"privacy={privacy_enabled}")
+
+        # One patch per step, built only from what the caller passed.
+        recording_inner: dict[str, Any] = {}
+        if recording_mode is not None:
+            recording_inner["mode"] = recording_mode
+        if retention_days is not None:
+            recording_inner["retentionDurationMs"] = retention_days * 86_400 * 1000
+        patches: dict[str, dict[str, Any]] = {}
+        if recording_inner:
+            patches["recording"] = {"recordingSettings": recording_inner}
+        if sensitivity is not None:
+            patches["sensitivity"] = {"motionSettings": {"sensitivity": sensitivity}}
+        if privacy_enabled is not None:
+            patches["privacy"] = {"privacyMask": {"enabled": privacy_enabled}}
+
+        # Read the camera first, for the dry run's before values and for the
+        # rollback snapshot. A read does not break the dry-run no-write rule.
         try:
             backend = resolve_backend(registry, controller, "protect")
             original = await backend.get_camera(camera_id)
@@ -588,90 +760,134 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             )
             return err(safe_error(exc))
 
-        # Capture the original sub-settings so rollback restores byte-identical
-        # nested state, not just "the keys we touched." (Privacy isn't
-        # captured here: step 3 (privacy) is the last step, so a failure there
-        # leaves the privacy block untouched — there's nothing to restore.)
-        original_recording: dict[str, Any] = dict(original.get("recordingSettings") or {})
-        original_motion: dict[str, Any] = dict(original.get("motionSettings") or {})
+        if dry_run:
+            changes: list[dict[str, Any]] = []
+            for patch in patches.values():
+                for section, inner in patch.items():
+                    current = original.get(section)
+                    for key, after in inner.items():
+                        before = current.get(key) if isinstance(current, dict) else None
+                        changes.append(
+                            {
+                                "setting": f"{section}.{key}",
+                                "before": before,
+                                "after": after,
+                                "changed": before != after,
+                            }
+                        )
+            return format_json(
+                {
+                    "dry_run": True,
+                    "controller": controller,
+                    "would_update": {"camera_id": camera_id, **patches},
+                    "changes": changes,
+                    "summary": f"Would provision camera {camera_id}: {', '.join(asked)}",
+                    "note": (
+                        "Composite preview. Settings not listed are left alone. "
+                        "Real apply rolls back to the pre-call snapshot on "
+                        "partial failure."
+                    ),
+                }
+            )
 
-        applied: dict[str, Any] = {
-            "recording": None,
-            "sensitivity": None,
-            "privacy": None,
+        # Capture the original sub-settings so rollback restores byte-identical
+        # nested state, not just "the keys we touched."
+        originals: dict[str, dict[str, Any]] = {
+            "recording": dict(original.get("recordingSettings") or {}),
+            "sensitivity": dict(original.get("motionSettings") or {}),
+            "privacy": dict(original.get("privacyMask") or {}),
+        }
+        restore_section = {
+            "recording": "recordingSettings",
+            "sensitivity": "motionSettings",
+            "privacy": "privacyMask",
         }
 
-        async def _rollback(failed_step: str) -> list[dict[str, Any]]:
+        # ``applied`` holds each step's returned record (what the response
+        # reports); ``landed`` is the steps the controller confirmed.
+        applied: dict[str, Any] = {"recording": None, "sensitivity": None, "privacy": None}
+        landed: list[str] = []
+
+        async def _rollback(failed_step: str, unconfirmed: bool) -> list[dict[str, Any]]:
             actions: list[dict[str, Any]] = []
             # Restore in reverse order of application so the camera lands in
-            # exactly the pre-call state regardless of which step blew up.
-            if applied["sensitivity"] is not None:
+            # exactly the pre-call state regardless of which step blew up. A
+            # step that was refused is not restored. One that may have applied
+            # (no record back, or an unknown outcome) is restored too: putting
+            # the old values back is safe either way.
+            for step in reversed(list(patches)):
+                if step not in landed and not (unconfirmed and step == failed_step):
+                    continue
+                section = restore_section[step]
+                asked_keys = patches[step][section]
+                # A key the camera did not have has no old value to put back.
+                absent = [f"{section}.{key}" for key in asked_keys if key not in originals[step]]
+                if absent:
+                    not_restored = (
+                        f"not_restored: {', '.join(absent)} had no value before this call"
+                    )
+                if len(absent) == len(asked_keys):
+                    actions.append({step: not_restored})
+                    continue
                 try:
-                    await backend.update_camera(camera_id, {"motionSettings": original_motion})
-                    actions.append({"sensitivity": "restored"})
+                    restored = await backend.update_camera(camera_id, {section: originals[step]})
                 except UniFiError as restore_exc:
                     logger.error(
-                        "provision_camera rollback (sensitivity) failed",
-                        extra={"error": str(restore_exc)},
+                        "provision_camera rollback failed",
+                        extra={"step": step, "error": str(restore_exc)},
                     )
-                    actions.append({"sensitivity": f"restore_failed: {restore_exc}"})
-            if applied["recording"] is not None:
-                try:
-                    await backend.update_camera(
-                        camera_id, {"recordingSettings": original_recording}
-                    )
-                    actions.append({"recording": "restored"})
-                except UniFiError as restore_exc:
-                    logger.error(
-                        "provision_camera rollback (recording) failed",
-                        extra={"error": str(restore_exc)},
-                    )
-                    actions.append({"recording": f"restore_failed: {restore_exc}"})
+                    actions.append({step: f"restore_failed: {restore_exc}"})
+                    continue
+                if restored is None:
+                    actions.append({step: "restore_unconfirmed: controller returned no record"})
+                elif absent:
+                    actions.append({step: f"{not_restored}; the rest was restored"})
+                else:
+                    actions.append({step: "restored"})
             logger.warning(
                 "provision_camera rolled back",
                 extra={"failed_step": failed_step, "rolled_back": actions},
             )
             return actions
 
-        async def _fail(step: str, exc: Exception) -> str:
-            rolled_back = await _rollback(step)
+        async def _fail(step: str, detail: str, *, unconfirmed: bool = False) -> str:
+            rolled_back = await _rollback(step, unconfirmed)
             return format_json(
                 {
-                    "error": f"provision_camera failed at {step}: {exc}",
+                    "error": f"provision_camera failed at {step}: {detail}",
+                    "failed_step": step,
                     "stub_mode": settings.stub_mode,
                     "partial": applied,
                     "rolled_back": rolled_back,
                 }
             )
 
-        # Step 1: recording mode + retention.
-        try:
-            applied["recording"] = await backend.update_camera(camera_id, recording_patch)
-        except UniFiError as exc:
-            return await _fail("recording", exc)
+        async def _apply() -> str:
+            for step, patch in patches.items():
+                try:
+                    record = await backend.update_camera(camera_id, patch)
+                except UniFiError as exc:
+                    return await _fail(step, safe_error(exc), unconfirmed=outcome_unknown(exc))
+                if record is None:
+                    # No record back means the camera was not found or the write
+                    # did nothing. Either way the step is not confirmed.
+                    return await _fail(
+                        step,
+                        "the controller returned no camera record "
+                        "(camera not found, or the write did nothing)",
+                        unconfirmed=True,
+                    )
+                applied[step] = record
+                landed.append(step)
 
-        # Step 2: motion sensitivity.
-        try:
-            applied["sensitivity"] = await backend.update_camera(camera_id, sensitivity_patch)
-        except UniFiError as exc:
-            return await _fail("sensitivity", exc)
+            return format_json(
+                {
+                    "summary": f"Provisioned camera {camera_id}: {', '.join(asked)}",
+                    **applied,
+                }
+            )
 
-        # Step 3: privacy mask.
-        try:
-            applied["privacy"] = await backend.update_camera(camera_id, privacy_patch)
-        except UniFiError as exc:
-            return await _fail("privacy", exc)
-
-        return format_json(
-            {
-                "summary": (
-                    f"Provisioned camera {camera_id}: mode={recording_mode}, "
-                    f"sensitivity={sensitivity}, retention={retention_days}d, "
-                    f"privacy={privacy_enabled}"
-                ),
-                **applied,
-            }
-        )
+        return await finish_once_started(_apply)
 
 
 __all__ = ["register"]

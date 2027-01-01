@@ -28,6 +28,8 @@ from mcp_unifi.config import ControllerConfig, Settings
 from mcp_unifi.dispatcher import build_registry
 from mcp_unifi.server import build_server
 
+pytestmark = pytest.mark.grant_boundary
+
 
 @pytest.fixture
 def authority(tmp_path, monkeypatch):
@@ -157,7 +159,7 @@ async def test_failed_audit_prevents_consumption_and_request(authority):
     grant(authority, operation)
     token = OPERATION.set(operation)
     try:
-        with pytest.raises(UniFiError, match="Audit is unhealthy"):
+        with pytest.raises(UniFiError, match="could not be recorded in the audit log"):
             await authority.begin("home", "default")
     finally:
         OPERATION.reset(token)
@@ -197,10 +199,10 @@ async def test_confirmation_is_bound_to_issuer(monkeypatch):
     payload = json.loads(preview.content[0].text)
     monkeypatch.setenv("MCP_UNIFI_STDIO_PRINCIPAL", "bob")
     refusal = await server.call_tool("confirm_destructive_action", {"token": payload["token"]})
-    assert "another caller" in refusal.content[0].text
+    assert "unknown or expired token" in refusal.content[0].text
     monkeypatch.setenv("MCP_UNIFI_STDIO_PRINCIPAL", "alice")
     result = await server.call_tool("confirm_destructive_action", {"token": payload["token"]})
-    assert '"deleted": true' in result.content[0].text
+    assert json.loads(result.content[0].text)["deleted"] is True
 
 
 async def test_concurrent_operations_consume_one_grant(authority):
@@ -329,7 +331,7 @@ async def test_confirmation_uses_original_exact_operator_grant(authority):
     preview = await server.call_tool("delete_vlan", {"network_id": "n1"})
     token = json.loads(preview.content[0].text)["token"]
     result = await server.call_tool("confirm_destructive_action", {"token": token})
-    assert '"deleted": true' in result.content[0].text
+    assert json.loads(result.content[0].text)["deleted"] is True
     assert deleted.call_count == 1
     with closing(sqlite3.connect(authority.journal)) as connection:
         row = connection.execute("SELECT intent,outcome FROM attempts").fetchone()
@@ -466,7 +468,7 @@ async def test_cancelled_completion_blocks_readiness_and_later_requests(
         return_value=httpx.Response(200, json={"data": [{"_id": "new"}]})
     )
 
-    @_audit.audited("completion_cancel_probe", mutates=True)
+    @_audit.audited("completion_cancel_probe", mutates=True, risk="medium")
     async def mutation():
         await client.create_wlan({"name": "test"})
         if body_raises:
@@ -479,7 +481,7 @@ async def test_cancelled_completion_blocks_readiness_and_later_requests(
     registry.authority = authority
     monkeypatch.setattr(server_module, "build_registry", lambda *args, **kwargs: registry)
     server = build_server(Settings(stub_mode=True, readonly=False, auth_required=False))
-    audit.set_audit_log(audit.AuditLog(BlockedCompletionSink()))
+    audit.set_audit_log(audit.AuditLog(BlockedCompletionSink(), write_bound=0.2))
 
     async def invoke():
         try:
@@ -520,13 +522,6 @@ async def test_queued_intent_cannot_write_after_cancelled_completion(authority, 
     from mcp_unifi.modules._audit import audited
 
     completion_entered = asyncio.Event()
-    intent_queued = asyncio.Event()
-
-    class ObservedLock(asyncio.Lock):
-        async def acquire(self):
-            if self.locked():
-                intent_queued.set()
-            return await super().acquire()
 
     class BlockedCompletionSink:
         async def write(self, event):
@@ -543,7 +538,7 @@ async def test_queued_intent_cannot_write_after_cancelled_completion(authority, 
         return_value=httpx.Response(200, json={"data": [{"_id": "new"}]})
     )
 
-    @audited("queued_completion_probe", mutates=True)
+    @audited("queued_completion_probe", mutates=True, risk="medium")
     async def mutation(name):
         await client.create_wlan({"name": name})
         return {"created": True}
@@ -559,8 +554,7 @@ async def test_queued_intent_cannot_write_after_cancelled_completion(authority, 
     registry.authority = authority
     monkeypatch.setattr(server_module, "build_registry", lambda *args, **kwargs: registry)
     server = build_server(Settings(stub_mode=True, readonly=False, auth_required=False))
-    log = audit.AuditLog(BlockedCompletionSink())
-    log._lock = ObservedLock()
+    log = audit.AuditLog(BlockedCompletionSink(), write_bound=0.5)
     audit.set_audit_log(log)
     first = asyncio.create_task(mutation(name="first"))
     second = None
@@ -568,19 +562,21 @@ async def test_queued_intent_cannot_write_after_cancelled_completion(authority, 
         await asyncio.wait_for(completion_entered.wait(), timeout=5)
         assert route.call_count == 1
         second = asyncio.create_task(mutation(name="second"))
-        await asyncio.wait_for(intent_queued.wait(), timeout=5)
+        async with asyncio.timeout(5):
+            while log.status()["backlog"] < 2:  # the first call's record, then this intent
+                await asyncio.sleep(0)
         assert not second.done()
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(first, timeout=5)
         assert authority.healthy is False
-        assert log.healthy is True
+        assert log.healthy is False
         second_result = (
             await asyncio.wait_for(asyncio.gather(second, return_exceptions=True), timeout=5)
         )[0]
         assert route.call_count == 1
         assert isinstance(second_result, UniFiError)
-        assert "unavailable" in str(second_result)
+        assert "No controller write was made" in str(second_result)
         with closing(sqlite3.connect(authority.journal)) as connection:
             assert connection.execute("SELECT grant_id,outcome FROM attempts").fetchall() == [
                 ("grant-one", "uncertain")
@@ -602,7 +598,7 @@ async def test_queued_intent_cannot_write_after_cancelled_completion(authority, 
 async def test_recorded_exception_outcome_keeps_authority_healthy(authority):
     from mcp_unifi.modules._audit import audited
 
-    @audited("recorded_exception_probe", mutates=True)
+    @audited("recorded_exception_probe", mutates=True, risk="medium")
     async def mutation():
         await authority.begin("home", "default")
         raise RuntimeError("synthetic tool failure")
@@ -1182,7 +1178,7 @@ async def test_raised_scope_denial_records_policy_and_resets_context(authority):
 
     audit.set_audit_log(audit.AuditLog(Sink()))
 
-    @audited("raised_scope_probe", mutates=False)
+    @audited("raised_scope_probe", mutates=False, risk="low")
     async def probe(controller="office"):
         authority.check_scope(controller)
         return {"success": True}
@@ -1219,7 +1215,7 @@ async def test_backend_cancellation_records_uncertain_and_requires_fresh_grant(a
     async with httpx.AsyncClient(transport=transport) as client:
         CLIENTS[client] = Target(authority, "home", "default")
 
-        @_audit.audited("backend_cancel_probe", mutates=True)
+        @_audit.audited("backend_cancel_probe", mutates=True, risk="medium")
         async def mutation():
             response = await request_with_retry(
                 client,

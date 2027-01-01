@@ -24,11 +24,18 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from mcp_unifi.annotations import CREATE, DESTRUCTIVE, READ_ONLY
+from mcp_unifi.backends import write_lock
 from mcp_unifi.clients.errors import safe_error
 from mcp_unifi.clients.unifi import UniFiError
 from mcp_unifi.dispatcher import resolve_backend
 from mcp_unifi.modules._audit import audited
-from mcp_unifi.modules.network._common import format_json, make_err
+from mcp_unifi.modules.network._common import (
+    NetworkRefError,
+    find_network,
+    format_json,
+    make_err,
+    same_network,
+)
 from mcp_unifi.modules.network._pending import format_preview_envelope, get_pending_actions
 
 if TYPE_CHECKING:
@@ -50,22 +57,24 @@ def _honeypot_id(entry: dict[str, Any]) -> str:
     return f"{entry.get('network_id', '')}:{entry.get('ip_address', '')}"
 
 
-async def _network_lookup(backend: Any) -> dict[str, dict[str, Any]]:
-    """Return ``{network_id: {name, ip_subnet, ...}}`` for friendly output."""
-    networks = await backend.list_networks()
-    out: dict[str, dict[str, Any]] = {}
-    for n in networks:
-        if isinstance(n, dict):
-            nid = n.get("_id")
-            if isinstance(nid, str):
-                out[nid] = n
-    return out
+async def _network_lookup(backend: Any) -> list[dict[str, Any]]:
+    """Every network record, for resolving an entry's ``network_id``."""
+    return [n for n in await backend.list_networks() if isinstance(n, dict)]
 
 
-def _enrich(entry: dict[str, Any], networks: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Attach human-readable network_name to a honeypot entry."""
+def _enrich(entry: dict[str, Any], networks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Attach human-readable network_name to a honeypot entry.
+
+    The entry's ``network_id`` is resolved by ``_id`` or ``legacy_id``: which
+    form a Network 11 controller stores in the ``ips`` setting has not been
+    seen live, and a lease from before the migration stores the legacy id.
+    A reference naming no network, or more than one, gets no name.
+    """
     nid = str(entry.get("network_id", ""))
-    net = networks.get(nid, {})
+    try:
+        net = find_network(networks, nid) or {}
+    except NetworkRefError:
+        net = {}
     return {
         "id": _honeypot_id(entry),
         "network_id": nid,
@@ -86,26 +95,48 @@ def _validate_ipv4(ip: str) -> str | None:
     return None
 
 
+def _validate_in_subnet(ip: str, network: dict[str, Any]) -> str | None:
+    """Return an error message if ``ip`` cannot be a host on ``network``.
+
+    UniFi stores ``ip_subnet`` in gateway form (``192.168.1.1/24``), so the
+    interface address is the gateway itself. A honeypot outside the subnet,
+    or on the gateway, network or broadcast address, is not a trap any
+    client can reach. A network record with no parseable ``ip_subnet`` is
+    left to the controller: there is nothing here to check against.
+    """
+    try:
+        iface = ipaddress.IPv4Interface(str(network.get("ip_subnet") or ""))
+    except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError):
+        return None
+    addr = ipaddress.IPv4Address(ip)
+    net = iface.network
+    name = network.get("name") or network.get("_id")
+    if addr not in net:
+        return f"ip {ip} is outside network {name} ({net})"
+    if addr == iface.ip:
+        return f"ip {ip} is the gateway address of network {name}"
+    if net.prefixlen <= 30 and addr in (net.network_address, net.broadcast_address):
+        return f"ip {ip} is the network or broadcast address of {net}"
+    return None
+
+
 def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> None:
     err = make_err(settings)
 
     @mcp.tool(annotations=READ_ONLY)
-    @audited("list_honeypots", mutates=False)
+    @audited("list_honeypots", mutates=False, risk="low")
     async def list_honeypots(controller: str = "default") -> str:
         """List configured honeypots and the global honeypot toggle.
 
         Side effects: None (read-only).
 
-        Returns ``{"enabled": bool, "honeypots": [...]}`` where each entry
-        carries ``id`` (synthesised ``network_id:ip``), ``network_id``,
-        ``network_name`` (looked up from ``list_networks``), ``ip``, and
-        ``version`` (always ``v4`` on UniFi 9.x).
+        Returns ``{"enabled", "honeypots"}``; each has ``id`` (``network_id:ip``),
+        ``network_id``, ``network_name``, ``ip`` and ``version``.
 
         Example: list_honeypots(controller="default")
 
         Args:
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            controller: Name of the UniFi controller to target.
         """
         try:
             backend = resolve_backend(registry, controller)
@@ -124,7 +155,7 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
         )
 
     @mcp.tool(annotations=CREATE)
-    @audited("create_honeypot", mutates=True)
+    @audited("create_honeypot", mutates=True, risk="high")
     async def create_honeypot(
         network_id: str,
         ip: str,
@@ -133,25 +164,18 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
     ) -> str:
         """Add a honeypot trap to a network.
 
-        Side effects:
-        - Reads the current ``ips`` setting, appends a new entry
-          ``{"network_id": ..., "ip_address": ..., "version": "v4"}``,
-          and writes the updated list back via ``POST /set/setting/ips``.
-        - Sets ``honeypot_enabled=true`` on the controller (the toggle
-          tracks list non-emptiness).
-        - Mutates controller state. Use dry_run=True to preview.
-
-        Refuses to write if the (network_id, ip) pair is already a
-        honeypot or if ``ip`` is not a valid LAN IPv4 address.
+        Mutates controller state (``dry_run=True`` previews): appends the entry to
+        the ``ips`` setting and sets ``honeypot_enabled=true``. Refused when the
+        pair already exists, or ``ip`` is not a LAN IPv4 inside the network's
+        subnet, or is its gateway, network or broadcast address.
 
         Example: create_honeypot(network_id="65f...", ip="10.0.50.2")
 
         Args:
-            network_id: The ``_id`` from ``list_networks`` for the VLAN the
-                honeypot should live on.
-            ip: Unallocated IPv4 address inside the target network.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
+            network_id: The network's ``_id`` (or ``legacy_id``) from
+                ``list_networks``.
+            ip: Unallocated IPv4 address inside that network.
+            controller: Name of the UniFi controller to target.
             dry_run: Preview the change without applying it.
         """
         validation_err = _validate_ipv4(ip)
@@ -165,77 +189,81 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             logger.exception("create_honeypot lookup failed")
             return err(safe_error(exc))
 
-        if network_id not in networks:
+        try:
+            network = find_network(networks, network_id)
+        except NetworkRefError as exc:
+            return err(str(exc))
+        if network is None:
             return err(f"network {network_id} not found")
+        subnet_err = _validate_in_subnet(ip, network)
+        if subnet_err is not None:
+            return err(subnet_err)
 
-        try:
-            record = await backend.get_setting("ips")
-        except UniFiError as exc:
-            logger.exception("create_honeypot ips lookup failed")
-            return err(safe_error(exc))
+        # The honeypot list is written back whole.
+        async with write_lock(backend):
+            try:
+                record = await backend.get_setting("ips")
+            except UniFiError as exc:
+                logger.exception("create_honeypot ips lookup failed")
+                return err(safe_error(exc))
 
-        existing = list(record.get("honeypot", []) or [])
-        for entry in existing:
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("network_id") == network_id and entry.get("ip_address") == ip:
-                return err(f"honeypot already exists at {ip} on {network_id}")
+            existing = list(record.get("honeypot", []) or [])
+            for entry in existing:
+                if not isinstance(entry, dict):
+                    continue
+                # The same network named by its other id is the same honeypot.
+                if entry.get("ip_address") == ip and same_network(
+                    networks, entry.get("network_id"), network_id
+                ):
+                    return err(f"honeypot already exists at {ip} on {network_id}")
 
-        new_entry = {"network_id": network_id, "ip_address": ip, "version": "v4"}
-        updated = [*existing, new_entry]
-        patch: dict[str, Any] = {"honeypot": updated, "honeypot_enabled": True}
+            new_entry = {"network_id": network_id, "ip_address": ip, "version": "v4"}
+            updated = [*existing, new_entry]
+            patch: dict[str, Any] = {"honeypot": updated, "honeypot_enabled": True}
 
-        if dry_run:
-            return format_json(
-                {
-                    "dry_run": True,
-                    "controller": controller,
-                    "would_patch": {"setting_key": "ips", "patch": patch},
-                    "summary": (
-                        f"Would add honeypot {ip} on {networks[network_id].get('name', network_id)}"
-                    ),
-                }
-            )
+            if dry_run:
+                return format_json(
+                    {
+                        "dry_run": True,
+                        "controller": controller,
+                        "would_patch": {"setting_key": "ips", "patch": patch},
+                        "summary": (
+                            f"Would add honeypot {ip} on {network.get('name', network_id)}"
+                        ),
+                    }
+                )
 
-        try:
-            await backend.set_setting("ips", patch)
-        except UniFiError as exc:
-            logger.exception("create_honeypot failed")
-            return err(safe_error(exc))
+            try:
+                await backend.set_setting("ips", patch)
+            except UniFiError as exc:
+                logger.exception("create_honeypot failed")
+                return err(safe_error(exc))
         return format_json(_enrich(new_entry, networks))
 
     @mcp.tool(annotations=DESTRUCTIVE)
-    @audited("delete_honeypot", mutates=True)
+    @audited("delete_honeypot", mutates=True, risk="high")
     async def delete_honeypot(
         id: str,
         controller: str = "default",
         dry_run: bool = False,
     ) -> str:
-        """Preview deletion of a honeypot entry.
+        """Delete a honeypot entry, after the person approves or a token is confirmed.
 
-        v0.7.0 destructive pattern: this tool does not delete on its own.
-        It returns a preview envelope with a ``token``; call
-        ``confirm_destructive_action(token)`` to commit. Tokens expire
-        after 5 minutes.
+        Approval: by default (``MCP_UNIFI_APPROVAL=token``) it deletes nothing
+        and returns a preview ``token`` for ``confirm_destructive_action``
+        (expires in 5 minutes). With ``MCP_UNIFI_APPROVAL=elicit`` the server
+        asks the person and deletes in this call only once they approve.
+        ``dry_run=True`` returns ``would_delete`` with no token.
 
-        Side effects:
-        - None until ``confirm_destructive_action`` runs against the token.
-        - On confirm: rewrites the ``ips`` setting's ``honeypot`` list with
-          the entry removed and sets ``honeypot_enabled`` based on whether
-          the resulting list is empty.
-        - ``dry_run=True`` returns the legacy ``would_delete`` envelope
-          with no token (informational only).
+        When run: removes only this entry (others added since the preview stay)
+        and turns ``honeypot_enabled`` off when none are left.
 
         Example: delete_honeypot(id="65f...:10.0.50.2")
 
         Args:
-            id: The synthesised honeypot id from ``list_honeypots`` in
-                ``{network_id}:{ip}`` form.
-            controller: Name of the UniFi controller to target. Defaults to
-                ``"default"``.
-            dry_run: ``True`` skips token generation and returns the legacy
-                ``{"dry_run": true, ...}`` envelope. ``False`` (default)
-                generates a preview token that must be confirmed.
+            id: The ``{network_id}:{ip}`` id from ``list_honeypots``.
+            controller: Name of the UniFi controller to target.
+            dry_run: True returns ``would_delete`` only, with no token.
         """
         if dry_run:
             return format_json(
@@ -255,13 +283,9 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
             return err(safe_error(exc))
 
         existing = list(record.get("honeypot", []) or [])
-        target_entry: dict[str, Any] | None = None
-        target_index = -1
-        for idx, entry in enumerate(existing):
-            if isinstance(entry, dict) and _honeypot_id(entry) == id:
-                target_entry = entry
-                target_index = idx
-                break
+        target_entry = next(
+            (e for e in existing if isinstance(e, dict) and _honeypot_id(e) == id), None
+        )
 
         if target_entry is None:
             return err(f"honeypot {id} not found")
@@ -274,12 +298,23 @@ def register(mcp: FastMCP, settings: Settings, registry: ControllerRegistry) -> 
 
         async def _execute() -> str:
             try:
-                remaining = [e for i, e in enumerate(existing) if i != target_index]
-                patch: dict[str, Any] = {
-                    "honeypot": remaining,
-                    "honeypot_enabled": bool(remaining),
-                }
-                await backend.set_setting("ips", patch)
+                # Re-read at confirm time. The list is written back wholesale,
+                # so a snapshot taken at preview time would drop any honeypot
+                # added while the token was outstanding (and could switch the
+                # feature off). Only the previewed entry is removed.
+                async with write_lock(backend):
+                    current = await backend.get_setting("ips")
+                    entries = list(current.get("honeypot", []) or [])
+                    remaining = [
+                        e for e in entries if not (isinstance(e, dict) and _honeypot_id(e) == id)
+                    ]
+                    if len(remaining) == len(entries):
+                        return err(f"honeypot {id} not found")
+                    patch: dict[str, Any] = {
+                        "honeypot": remaining,
+                        "honeypot_enabled": bool(remaining),
+                    }
+                    await backend.set_setting("ips", patch)
                 return format_json({"deleted": True, "honeypot_id": id})
             except UniFiError as exc:
                 logger.exception("delete_honeypot failed", extra={"honeypot_id": id})

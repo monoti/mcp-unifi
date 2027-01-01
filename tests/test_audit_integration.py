@@ -13,16 +13,18 @@ this file verifies the integration:
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fastmcp import FastMCP
+from fastmcp import Client, FastMCP
 
-from mcp_unifi.audit import REDACTED, AuditLog, FileSink, set_audit_log
+from mcp_unifi.audit import REDACTED, AuditEvent, AuditLog, FileSink, set_audit_log
 from mcp_unifi.clients.stubs import StubState
 from mcp_unifi.config import Settings
+from mcp_unifi.modules import _audit
 from mcp_unifi.modules._audit import audited
 from mcp_unifi.server import build_server
 
@@ -191,7 +193,7 @@ async def test_audit_records_failure_and_reraises(
 
     # ``mutates`` is required (v0.21.0 write gate); this synthetic tool is
     # never registered with FastMCP, so the value only has to be declared.
-    @audited("synthetic_tool", mutates=True)
+    @audited("synthetic_tool", mutates=True, risk="medium")
     async def boom(controller: str = "default", thing: str = "x") -> str:
         raise RuntimeError("explosive disassembly")
 
@@ -203,9 +205,49 @@ async def test_audit_records_failure_and_reraises(
     ev = events[0]
     assert ev["tool"] == "synthetic_tool"
     assert ev["success"] is False
-    assert ev["error"] == "Operation failed."
+    assert ev["error"] == "Operation failed (RuntimeError)."
     assert ev["result"] is None
     assert ev["args"]["thing"] == "y"
+
+
+async def test_a_returned_error_envelope_is_recorded_as_a_failure(
+    file_sink_audit_log: tuple[Path, AuditLog],
+) -> None:
+    """A tool that returns the error envelope failed, and its record says so.
+
+    Until 0.36.0 it was recorded ``success: true`` because the body returned,
+    so a write the controller rejected read as a successful write.
+    """
+    log_path, _ = file_sink_audit_log
+
+    @audited("synthetic_rejected_tool", mutates=True, risk="medium")
+    async def rejected(controller: str = "default") -> str:
+        return json.dumps({"error": "HTTP 400: api.err.InvalidPayload", "stub_mode": False})
+
+    await rejected()
+
+    ev = _read_events(log_path)[0]
+    assert ev["success"] is False
+    assert ev["error"] == "HTTP 400: api.err.InvalidPayload"
+    assert ev["result"]["error"] == "HTTP 400: api.err.InvalidPayload"
+    assert ev["denied_by"] is None
+
+
+async def test_a_result_with_its_own_error_field_is_still_a_success(
+    file_sink_audit_log: tuple[Path, AuditLog],
+) -> None:
+    """Only the envelope (``error`` plus ``stub_mode``) marks a failure."""
+    log_path, _ = file_sink_audit_log
+
+    @audited("synthetic_error_field_tool", mutates=False, risk="low")
+    async def reads(controller: str = "default") -> str:
+        return json.dumps({"events": [], "error": "last poll timed out"})
+
+    await reads()
+
+    ev = _read_events(log_path)[0]
+    assert ev["success"] is True
+    assert ev["error"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -252,7 +294,7 @@ async def test_annotate_audit_overrides_controller_and_adds_args(
 
     log_path, _ = file_sink_audit_log
 
-    @audited("synthetic_annotated_tool", mutates=True)
+    @audited("synthetic_annotated_tool", mutates=True, risk="medium")
     async def synthetic_annotated_tool(token: str) -> str:
         annotate_audit(controller="office", preview_id="3f1a2b4c", action="delete_vlan")
         return json.dumps({"deleted": True})
@@ -273,7 +315,7 @@ async def test_annotate_audit_survives_a_raising_tool(
 
     log_path, _ = file_sink_audit_log
 
-    @audited("synthetic_annotated_raiser", mutates=True)
+    @audited("synthetic_annotated_raiser", mutates=True, risk="medium")
     async def synthetic_annotated_raiser() -> str:
         annotate_audit(controller="office")
         raise RuntimeError("boom")
@@ -310,3 +352,143 @@ async def test_confirm_event_links_to_preview_without_the_token(
     assert confirm_ev["args"]["action"] == "delete_vlan"
     assert confirm_ev["controller"] == preview_ev["controller"]
     assert confirm_ev["result"]["deleted"] is True
+
+
+# ---------------------------------------------------------------------------
+# A cancelled call is still recorded (review 2026-11, finding A1)
+# ---------------------------------------------------------------------------
+
+
+class _SlowSink:
+    """Sink whose write yields to the loop, the way a real file or syslog write does.
+
+    The pause is what makes the test honest: an emit that is not shielded from
+    the cancellation is interrupted right here and never lands.
+    """
+
+    def __init__(self) -> None:
+        self.events: list[AuditEvent] = []
+
+    async def write(self, event: AuditEvent) -> None:
+        await asyncio.sleep(0.05)
+        self.events.append(event)
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def _wait_for(predicate: Any, timeout: float = 3.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate() and loop.time() < deadline:
+        await asyncio.sleep(0.02)
+
+
+async def test_cancelled_call_through_client_is_recorded_once() -> None:
+    """The cancel_e2e shape: a real FastMCP Client cancels a write mid-flight.
+
+    The tool has sent its request (``sent`` is recorded) when the client
+    cancels. Before the fix the decorator only caught ``Exception``, so the
+    ``CancelledError`` skipped the emit and the write left no audit line.
+    """
+    sink = _SlowSink()
+    set_audit_log(AuditLog(sink=sink))
+    side_effects: list[str] = []
+    mcp = FastMCP("cancel-test")
+
+    @mcp.tool()
+    @audited("synthetic_cancelled_delete", mutates=True, risk="medium")
+    async def synthetic_cancelled_delete(rule_id: str) -> str:
+        side_effects.append("sent")
+        await asyncio.sleep(2)
+        side_effects.append("answered")
+        return json.dumps({"deleted": True})
+
+    async with Client(mcp) as client:
+        call = asyncio.create_task(client.call_tool("synthetic_cancelled_delete", {"rule_id": "x"}))
+        await _wait_for(lambda: bool(side_effects))
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        await _wait_for(lambda: bool(sink.events))
+        # Give a second, wrongly duplicated record time to land too.
+        await asyncio.sleep(0.2)
+
+    assert side_effects == ["sent"], "the server-side call should have been cancelled"
+    assert len(sink.events) == 1
+    event = sink.events[0]
+    assert event.tool == "synthetic_cancelled_delete"
+    assert event.success is False
+    assert event.error == _audit.CANCELLED_ERROR
+    assert "unknown" in event.error
+    assert event.result is None
+    assert event.args["rule_id"] == "x"
+
+
+async def test_cancelled_call_is_recorded_and_cancellation_propagates() -> None:
+    """Direct task cancellation: one record, then the CancelledError comes back out."""
+    sink = _SlowSink()
+    set_audit_log(AuditLog(sink=sink))
+    started = asyncio.Event()
+
+    @audited("synthetic_cancelled_write", mutates=True, risk="medium")
+    async def synthetic_cancelled_write(controller: str = "default") -> str:
+        started.set()
+        await asyncio.sleep(2)
+        return "{}"
+
+    task = asyncio.create_task(synthetic_cancelled_write(controller="office"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert task.cancelled()
+    assert len(sink.events) == 1
+    assert sink.events[0].success is False
+    assert sink.events[0].error == _audit.CANCELLED_ERROR
+    assert sink.events[0].controller == "office"
+
+
+async def test_an_approved_call_that_raises_is_still_recorded_as_approved() -> None:
+    """The person said yes and the change failed: the record must say both."""
+    sink = _SlowSink()
+    set_audit_log(AuditLog(sink=sink))
+
+    @audited("synthetic_approved_failure", mutates=True, risk="medium")
+    async def synthetic_approved_failure(controller: str = "default") -> str:
+        raise RuntimeError("the controller hung up")
+
+    with pytest.raises(RuntimeError), _audit.approved_through("elicitation"):
+        await synthetic_approved_failure()
+
+    (event,) = sink.events
+    assert event.success is False
+    assert event.approved_by == "elicitation"
+
+
+async def test_an_approved_call_that_is_cancelled_is_still_recorded_as_approved() -> None:
+    """A cancelled approved write may have landed, so the approval stays on its record."""
+    sink = _SlowSink()
+    set_audit_log(AuditLog(sink=sink))
+    started = asyncio.Event()
+
+    @audited("synthetic_approved_cancel", mutates=True, risk="medium")
+    async def synthetic_approved_cancel(controller: str = "default") -> str:
+        started.set()
+        await asyncio.sleep(2)
+        return "{}"
+
+    async def approved_run() -> str:
+        with _audit.approved_through("elicitation"):
+            return await synthetic_approved_cancel()
+
+    task = asyncio.create_task(approved_run())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    (event,) = sink.events
+    assert event.error == _audit.CANCELLED_ERROR
+    assert event.approved_by == "elicitation"

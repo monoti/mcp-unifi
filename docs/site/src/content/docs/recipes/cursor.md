@@ -31,3 +31,5 @@ Edit `.cursor/mcp.json` for a project or `~/.cursor/mcp.json` for your user. Rep
 Store the controller API key in the protected file outside the repository and client configuration. Configure a trusted CA or an independently verified certificate pin when the controller certificate requires it. Keep TLS verification enabled. Use `STUB_MODE=true` to try synthetic tools without a controller.
 
 Fully quit and restart Cursor after editing configuration. Start a conversation and request a read such as listing devices. For writable mode, follow [external approval and journal setup](../guides/hardening.md#approving-a-real-mutation). Keep the approving operator's command and files inaccessible to the caller's other tools.
+
+If the server does not start, see [Troubleshooting](/mcp-unifi/guides/troubleshooting/).
